@@ -8,15 +8,53 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-fn default_speed() -> f64 {
-    1.0
-}
-
 fn deserialize_speed<'de, D>(deserializer: D) -> Result<f64, D::Error>
 where
     D: Deserializer<'de>,
 {
     Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(1.0))
+}
+
+fn deserialize_str_or_null<'de, D, T, F>(deserializer: D, map_fn: F) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default,
+    F: FnOnce(&str) -> T,
+{
+    struct StrOrNullVisitor<F>(F);
+
+    impl<'de, T, F> serde::de::Visitor<'de> for StrOrNullVisitor<F>
+    where
+        T: Default,
+        F: FnOnce(&str) -> T,
+    {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(T::default())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(T::default())
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok((self.0)(v))
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_str(self)
+        }
+    }
+
+    deserializer.deserialize_option(StrOrNullVisitor(map_fn))
 }
 
 fn deserialize_clamped_volume<'de, D>(deserializer: D) -> Result<u8, D::Error>
@@ -64,13 +102,14 @@ impl<'de> Deserialize<'de> for RepeatMode {
     where
         D: Deserializer<'de>,
     {
-        let s = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
-        Ok(if s.eq_ignore_ascii_case("context") {
-            Self::Context
-        } else if s.eq_ignore_ascii_case("track") {
-            Self::Track
-        } else {
-            Self::Off
+        deserialize_str_or_null(deserializer, |s| {
+            if s.eq_ignore_ascii_case("context") {
+                Self::Context
+            } else if s.eq_ignore_ascii_case("track") {
+                Self::Track
+            } else {
+                Self::Off
+            }
         })
     }
 }
@@ -90,13 +129,14 @@ impl<'de> Deserialize<'de> for PlaybackStatus {
     where
         D: Deserializer<'de>,
     {
-        let s = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
-        Ok(if s.eq_ignore_ascii_case("playing") {
-            Self::Playing
-        } else if s.eq_ignore_ascii_case("paused") {
-            Self::Paused
-        } else {
-            Self::Idle
+        deserialize_str_or_null(deserializer, |s| {
+            if s.eq_ignore_ascii_case("playing") {
+                Self::Playing
+            } else if s.eq_ignore_ascii_case("paused") {
+                Self::Paused
+            } else {
+                Self::Idle
+            }
         })
     }
 }
@@ -136,12 +176,16 @@ impl<'de> Deserialize<'de> for QueueSource {
     where
         D: Deserializer<'de>,
     {
-        let s = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
-        Ok(match s.as_str() {
-            "queue" => Self::Queue,
-            "context" => Self::Context,
-            "autoplay" => Self::Autoplay,
-            _ => Self::Unknown(s),
+        deserialize_str_or_null(deserializer, |s| {
+            if s.eq_ignore_ascii_case("queue") {
+                Self::Queue
+            } else if s.eq_ignore_ascii_case("context") {
+                Self::Context
+            } else if s.eq_ignore_ascii_case("autoplay") {
+                Self::Autoplay
+            } else {
+                Self::Unknown(s.to_owned())
+            }
         })
     }
 }
@@ -320,7 +364,7 @@ pub struct EntityEnvelope {
 impl EntityEnvelope {
     /// Returns the entity display title, or empty string if absent.
     pub fn title(&self) -> &str {
-        self.decorations.identity.name.as_str()
+        self.decorations.identity.name.trim()
     }
 
     /// Formats non-empty unique creator/artist names joined with `", "`.
@@ -357,8 +401,8 @@ impl EntityEnvelope {
             .decorations
             .identity
             .name
-            .as_str();
-        (!name.trim().is_empty()).then_some(name)
+            .trim();
+        (!name.is_empty()).then_some(name)
     }
 
     /// Returns track/episode duration in milliseconds (`0` when unknown).
@@ -374,13 +418,13 @@ impl EntityEnvelope {
                 .iter()
                 .find(|c| c.size.eq_ignore_ascii_case(preferred) && !c.url.trim().is_empty())
             {
-                return Some(cover.url.as_str());
+                return Some(cover.url.trim());
             }
         }
         covers
             .iter()
             .find(|c| !c.url.trim().is_empty())
-            .map(|c| c.url.as_str())
+            .map(|c| c.url.trim())
     }
 }
 
@@ -392,7 +436,7 @@ pub struct PositionState {
     pub position_ms: u64,
     #[serde(deserialize_with = "null_as_default")]
     pub timestamp_ms: u64,
-    #[serde(default = "default_speed", deserialize_with = "deserialize_speed")]
+    #[serde(deserialize_with = "deserialize_speed")]
     pub speed: f64,
 }
 
@@ -432,7 +476,7 @@ pub struct PlaybackOptions {
 pub struct PlaybackContext {
     #[serde(deserialize_with = "null_as_default")]
     pub uri: String,
-    #[serde(rename = "type", default, deserialize_with = "null_as_default")]
+    #[serde(rename = "type", deserialize_with = "null_as_default")]
     pub kind: String,
 }
 
@@ -500,11 +544,9 @@ pub enum SoloistEvent {
 }
 
 #[derive(Deserialize)]
-struct RawEventEnvelope {
+struct EventHeader {
     #[serde(rename = "type", default, deserialize_with = "null_as_default")]
     event_type: String,
-    #[serde(flatten)]
-    payload: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -529,7 +571,7 @@ struct RawPlaybackChanged {
     position: Option<PositionState>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default)]
 struct RawPositionSync {
     position: Option<PositionState>,
@@ -537,8 +579,19 @@ struct RawPositionSync {
     position_ms: u64,
     #[serde(deserialize_with = "null_as_default")]
     timestamp_ms: u64,
-    #[serde(default = "default_speed", deserialize_with = "deserialize_speed")]
+    #[serde(deserialize_with = "deserialize_speed")]
     speed: f64,
+}
+
+impl Default for RawPositionSync {
+    fn default() -> Self {
+        Self {
+            position: None,
+            position_ms: 0,
+            timestamp_ms: 0,
+            speed: 1.0,
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -567,12 +620,11 @@ struct RawQueueChanged {
 impl SoloistEvent {
     /// Parses a JSON text frame from Soloist into a typed event.
     pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
-        let envelope: RawEventEnvelope = serde_json::from_str(raw)?;
-        let value = serde_json::Value::Object(envelope.payload);
+        let header: EventHeader = serde_json::from_str(raw)?;
 
-        match envelope.event_type.as_str() {
+        match header.event_type.as_str() {
             "auth_state" => {
-                let parsed: RawAuthState = serde_json::from_value(value)?;
+                let parsed: RawAuthState = serde_json::from_str(raw)?;
                 let logged_in = parsed
                     .logged_in
                     .or(parsed.authenticated)
@@ -586,20 +638,20 @@ impl SoloistEvent {
                     });
                 Ok(Self::AuthState { logged_in })
             }
-            "playback_state" => Ok(Self::PlaybackState(serde_json::from_value(value)?)),
+            "playback_state" => Ok(Self::PlaybackState(serde_json::from_str(raw)?)),
             "track_changed" => {
-                let parsed: RawTrackChanged = serde_json::from_value(value)?;
+                let parsed: RawTrackChanged = serde_json::from_str(raw)?;
                 Ok(Self::TrackChanged { item: parsed.item })
             }
             "playback_changed" => {
-                let parsed: RawPlaybackChanged = serde_json::from_value(value)?;
+                let parsed: RawPlaybackChanged = serde_json::from_str(raw)?;
                 Ok(Self::PlaybackChanged {
                     status: parsed.status,
                     position: parsed.position,
                 })
             }
             "position_sync" => {
-                let parsed: RawPositionSync = serde_json::from_value(value)?;
+                let parsed: RawPositionSync = serde_json::from_str(raw)?;
                 let pos = parsed.position.unwrap_or(PositionState {
                     position_ms: parsed.position_ms,
                     timestamp_ms: parsed.timestamp_ms,
@@ -608,27 +660,27 @@ impl SoloistEvent {
                 Ok(Self::PositionSync(pos))
             }
             "device_changed" => {
-                let parsed: RawDeviceChanged = serde_json::from_value(value)?;
+                let parsed: RawDeviceChanged = serde_json::from_str(raw)?;
                 Ok(Self::DeviceChanged {
                     is_active: parsed.is_active,
                     volume: parsed.volume,
                 })
             }
             "context_changed" => {
-                let parsed: RawContextChanged = serde_json::from_value(value)?;
+                let parsed: RawContextChanged = serde_json::from_str(raw)?;
                 Ok(Self::ContextChanged {
                     context: parsed.context,
                 })
             }
             "queue_changed" => {
-                let parsed: RawQueueChanged = serde_json::from_value(value)?;
+                let parsed: RawQueueChanged = serde_json::from_str(raw)?;
                 Ok(Self::QueueChanged {
                     previous: parsed.previous,
                     upcoming: parsed.upcoming,
                 })
             }
             _ => Ok(Self::Unknown {
-                event_type: envelope.event_type,
+                event_type: header.event_type,
             }),
         }
     }
@@ -1206,6 +1258,228 @@ mod tests {
         assert_eq!(
             SoloistEvent::from_json(r#"{"type":"track_changed","item":null}"#).unwrap(),
             SoloistEvent::TrackChanged { item: None }
+        );
+    }
+
+    #[test]
+    fn clamps_negative_float_and_null_volumes() {
+        assert_eq!(
+            serde_json::from_str::<VolumeState>(r#"{"volume":-10}"#)
+                .unwrap()
+                .volume,
+            0
+        );
+        assert_eq!(
+            serde_json::from_str::<VolumeState>(r#"{"volume":65.6}"#)
+                .unwrap()
+                .volume,
+            66
+        );
+        assert_eq!(
+            serde_json::from_str::<VolumeState>(r#"{"volume":null}"#)
+                .unwrap()
+                .volume,
+            0
+        );
+    }
+
+    #[test]
+    fn flat_position_sync_defaults_speed_on_omitted_and_null() {
+        let omitted = r#"{"type":"position_sync","position_ms":2500,"timestamp_ms":200}"#;
+        assert_eq!(
+            SoloistEvent::from_json(omitted).unwrap(),
+            SoloistEvent::PositionSync(PositionState {
+                position_ms: 2500,
+                timestamp_ms: 200,
+                speed: 1.0,
+            })
+        );
+
+        let null_speed =
+            r#"{"type":"position_sync","position_ms":2500,"timestamp_ms":200,"speed":null}"#;
+        assert_eq!(
+            SoloistEvent::from_json(null_speed).unwrap(),
+            SoloistEvent::PositionSync(PositionState {
+                position_ms: 2500,
+                timestamp_ms: 200,
+                speed: 1.0,
+            })
+        );
+
+        let nested_null_speed = r#"{"type":"position_sync","position":{"position_ms":1500,"timestamp_ms":100,"speed":null}}"#;
+        assert_eq!(
+            SoloistEvent::from_json(nested_null_speed).unwrap(),
+            SoloistEvent::PositionSync(PositionState {
+                position_ms: 1500,
+                timestamp_ms: 100,
+                speed: 1.0,
+            })
+        );
+
+        assert_eq!(RawPositionSync::default().speed, 1.0);
+    }
+
+    #[test]
+    fn missing_and_null_event_type_yield_unknown_and_validate_json() {
+        assert_eq!(
+            SoloistEvent::from_json(r#"{"foo":123}"#).unwrap(),
+            SoloistEvent::Unknown {
+                event_type: String::new()
+            }
+        );
+        assert_eq!(
+            SoloistEvent::from_json(r#"{"type":null,"foo":123}"#).unwrap(),
+            SoloistEvent::Unknown {
+                event_type: String::new()
+            }
+        );
+        assert!(SoloistEvent::from_json(r#"{"type":"future_event","broken":"#).is_err());
+        assert!(SoloistEvent::from_json(r#"{"type":123}"#).is_err());
+    }
+
+    #[test]
+    fn queue_source_repeat_and_status_handle_null_and_ascii_case() {
+        assert_eq!(
+            serde_json::from_str::<QueueSource>("null").unwrap(),
+            QueueSource::Unknown(String::new())
+        );
+        assert_eq!(
+            serde_json::from_str::<QueueSource>(r#""QUEUE""#).unwrap(),
+            QueueSource::Queue
+        );
+        assert_eq!(
+            serde_json::from_str::<QueueSource>(r#""Context""#).unwrap(),
+            QueueSource::Context
+        );
+        assert_eq!(
+            serde_json::from_str::<QueueSource>(r#""AutoPlay""#).unwrap(),
+            QueueSource::Autoplay
+        );
+        assert_eq!(
+            serde_json::from_str::<RepeatMode>(r#""Context""#).unwrap(),
+            RepeatMode::Context
+        );
+        assert_eq!(
+            serde_json::from_str::<RepeatMode>(r#""TRACK""#).unwrap(),
+            RepeatMode::Track
+        );
+        assert_eq!(
+            serde_json::from_str::<PlaybackStatus>(r#""PLAYING""#).unwrap(),
+            PlaybackStatus::Playing
+        );
+        assert_eq!(
+            serde_json::from_str::<PlaybackStatus>(r#""Paused""#).unwrap(),
+            PlaybackStatus::Paused
+        );
+        assert!(serde_json::from_str::<RepeatMode>("123").is_err());
+        assert!(serde_json::from_str::<PlaybackStatus>("123").is_err());
+        assert!(serde_json::from_str::<QueueSource>("123").is_err());
+    }
+
+    #[test]
+    fn trims_entity_title_album_name_and_cover_urls() {
+        let preferred = EntityEnvelope {
+            decorations: Decorations {
+                identity: IdentityDecorations {
+                    name: "  Midnight City  ".to_owned(),
+                    ..Default::default()
+                },
+                parent: Some(Box::new(EntityRef {
+                    entity: EntityEnvelope {
+                        decorations: Decorations {
+                            identity: IdentityDecorations {
+                                name: "\tHurry Up, We're Dreaming \n".to_owned(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                })),
+                visual_identity: VisualIdentity {
+                    cover: vec![CoverImage {
+                        url: "  https://img/preferred  ".to_owned(),
+                        size: "default".to_owned(),
+                    }],
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(preferred.title(), "Midnight City");
+        assert_eq!(preferred.album_name(), Some("Hurry Up, We're Dreaming"));
+        assert_eq!(preferred.best_cover_url(), Some("https://img/preferred"));
+
+        let fallback = EntityEnvelope {
+            decorations: Decorations {
+                identity: IdentityDecorations {
+                    name: "   ".to_owned(),
+                    ..Default::default()
+                },
+                parent: Some(Box::new(EntityRef {
+                    entity: EntityEnvelope {
+                        decorations: Decorations {
+                            identity: IdentityDecorations {
+                                name: "   ".to_owned(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                })),
+                visual_identity: VisualIdentity {
+                    cover: vec![CoverImage {
+                        url: "\n https://img/fallback \t".to_owned(),
+                        size: "custom".to_owned(),
+                    }],
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(fallback.title(), "");
+        assert_eq!(fallback.album_name(), None);
+        assert_eq!(fallback.best_cover_url(), Some("https://img/fallback"));
+    }
+
+    #[test]
+    fn parses_playback_state_with_context_and_available_actions() {
+        let raw = r#"{
+            "type":"playback_state",
+            "status":"paused",
+            "context":{"uri":"spotify:playlist:mix","type":"playlist"},
+            "available_actions":["resume","seek","skip_next"]
+        }"#;
+        match SoloistEvent::from_json(raw).unwrap() {
+            SoloistEvent::PlaybackState(st) => {
+                assert_eq!(st.status, PlaybackStatus::Paused);
+                assert_eq!(
+                    st.context,
+                    Some(PlaybackContext {
+                        uri: "spotify:playlist:mix".to_owned(),
+                        kind: "playlist".to_owned(),
+                    })
+                );
+                assert_eq!(st.available_actions, vec!["resume", "seek", "skip_next"]);
+            }
+            _ => panic!("expected PlaybackState"),
+        }
+
+        assert_eq!(
+            serde_json::from_str::<PlaybackContext>(r#"{"uri":"spotify:album:1","type":null}"#)
+                .unwrap(),
+            PlaybackContext {
+                uri: "spotify:album:1".to_owned(),
+                kind: String::new(),
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<PlaybackContext>(r#"{"uri":"spotify:album:2"}"#).unwrap(),
+            PlaybackContext {
+                uri: "spotify:album:2".to_owned(),
+                kind: String::new(),
+            }
         );
     }
 }

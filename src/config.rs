@@ -199,9 +199,7 @@ impl AppPaths {
             .or_else(|| env("NULLWAVE_CONFIG").and_then(non_empty_os_path));
 
         let (config_file, crates_file, fallback_root) = if let Some(custom) = custom_config {
-            let parent = custom
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
+            let parent = non_empty_parent(&custom)
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf();
             let crates = parent.join("crates.toml");
@@ -256,7 +254,7 @@ impl Config {
 
     /// Persists configuration to `path`, creating parent directories and restricting mode to `0600` on Unix.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(parent) = non_empty_parent(path) {
             fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
                 path: parent.to_path_buf(),
                 source,
@@ -289,6 +287,10 @@ impl Config {
     fn resolve_ws_override_with(env: impl Fn(&str) -> Option<String>) -> Option<String> {
         env("NULLWAVE_WS").and_then(|v| non_empty_trimmed(&v))
     }
+}
+
+fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
 fn non_empty_trimmed(raw: &str) -> Option<String> {
@@ -356,17 +358,14 @@ fn write_and_rename(
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     file.write_all(bytes)?;
-    file.flush()?;
+    file.sync_data()?;
     // Close the handle before renaming so Windows does not fail with sharing violation.
     drop(file);
     fs::rename(tmp_path, target)
 }
 
 fn write_config_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = non_empty_parent(path).unwrap_or_else(|| Path::new("."));
     let (tmp_path, file) = open_unique_temp(parent)?;
     let res = write_and_rename(file, &tmp_path, path, bytes);
     if res.is_err() {
@@ -613,11 +612,22 @@ mod tests {
 
     #[test]
     fn macos_honors_only_absolute_xdg_config_home() {
+        #[cfg(unix)]
+        {
+            let dir = resolve_default_config_dir(true, None, &|k| {
+                (k == "XDG_CONFIG_HOME").then(|| OsString::from("/Users/alice/.config"))
+            })
+            .unwrap();
+            assert_eq!(dir, PathBuf::from("/Users/alice/.config/nullwave"));
+        }
+
+        let abs_temp = std::env::temp_dir();
+        let temp_xdg = abs_temp.clone().into_os_string();
         let dir = resolve_default_config_dir(true, None, &|k| {
-            (k == "XDG_CONFIG_HOME").then(|| OsString::from("/Users/alice/.config"))
+            (k == "XDG_CONFIG_HOME").then(|| temp_xdg.clone())
         })
         .unwrap();
-        assert_eq!(dir, PathBuf::from("/Users/alice/.config/nullwave"));
+        assert_eq!(dir, abs_temp.join("nullwave"));
 
         assert!(
             resolve_default_config_dir(true, None, &|k| {
@@ -628,7 +638,7 @@ mod tests {
         assert!(resolve_default_config_dir(true, None, &|_| None).is_err());
         assert!(
             resolve_default_config_dir(false, None, &|k| {
-                (k == "XDG_CONFIG_HOME").then(|| OsString::from("/home/alice/.config"))
+                (k == "XDG_CONFIG_HOME").then(|| temp_xdg.clone())
             })
             .is_err()
         );

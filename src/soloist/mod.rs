@@ -60,23 +60,66 @@ where
     deserializer.deserialize_option(StrOrNullVisitor(map_fn))
 }
 
-fn deserialize_clamped_volume<'de, D>(deserializer: D) -> Result<u8, D::Error>
+fn clamp_volume_number(num: &serde_json::Number) -> u8 {
+    if let Some(u) = num.as_u64() {
+        return u.min(100) as u8;
+    }
+    if let Some(i) = num.as_i64() {
+        return i.clamp(0, 100) as u8;
+    }
+    if let Some(f) = num.as_f64() && f.is_finite() {
+        return f.clamp(0.0, 100.0).round() as u8;
+    }
+    0
+}
+
+fn deserialize_available_actions<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let Some(num) = Option::<serde_json::Number>::deserialize(deserializer)? else {
-        return Ok(0);
-    };
-    if let Some(u) = num.as_u64() {
-        return Ok(u.min(100) as u8);
+    struct ActionsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ActionsVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array or object of available actions")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<Option<String>>()? {
+                if let Some(s) = item {
+                    out.push(s);
+                }
+            }
+            Ok(out)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some((key, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                out.push(key);
+            }
+            Ok(out)
+        }
     }
-    if let Some(i) = num.as_i64() {
-        return Ok(i.clamp(0, 100) as u8);
-    }
-    if let Some(f) = num.as_f64() {
-        return Ok(f.clamp(0.0, 100.0).round() as u8);
-    }
-    Ok(0)
+
+    deserializer.deserialize_any(ActionsVisitor)
 }
 
 /// Playback repeat mode supported by Soloist.
@@ -123,6 +166,7 @@ impl<'de> Deserialize<'de> for RepeatMode {
 pub enum PlaybackStatus {
     Playing,
     Paused,
+    Buffering,
     #[default]
     Idle,
 }
@@ -137,6 +181,8 @@ impl<'de> Deserialize<'de> for PlaybackStatus {
                 Self::Playing
             } else if s.eq_ignore_ascii_case("paused") {
                 Self::Paused
+            } else if s.eq_ignore_ascii_case("buffering") {
+                Self::Buffering
             } else {
                 Self::Idle
             }
@@ -240,6 +286,12 @@ enum OutboundCommandBody<'a> {
     SetRepeat {
         mode: RepeatMode,
     },
+    SetRepeatContext {
+        enabled: bool,
+    },
+    SetRepeatTrack {
+        enabled: bool,
+    },
     AddToQueue {
         uri: &'a str,
     },
@@ -280,6 +332,35 @@ impl SoloistCommand {
         };
         serde_json::to_string(&payload)
             .expect("outbound SoloistCommand serialization is infallible")
+    }
+
+    /// Serializes the command to one or more Soloist WebSocket JSON wire frames.
+    pub fn to_wire_frames(&self) -> Vec<String> {
+        let serialize_body = |body: OutboundCommandBody<'_>| {
+            let payload = OutboundCommand {
+                kind: "command",
+                body,
+            };
+            serde_json::to_string(&payload)
+                .expect("outbound SoloistCommand serialization is infallible")
+        };
+        match self {
+            Self::SetRepeat { mode } => match mode {
+                RepeatMode::Off => vec![
+                    serialize_body(OutboundCommandBody::SetRepeatTrack { enabled: false }),
+                    serialize_body(OutboundCommandBody::SetRepeatContext { enabled: false }),
+                ],
+                RepeatMode::Context => vec![
+                    serialize_body(OutboundCommandBody::SetRepeatTrack { enabled: false }),
+                    serialize_body(OutboundCommandBody::SetRepeatContext { enabled: true }),
+                ],
+                RepeatMode::Track => vec![
+                    serialize_body(OutboundCommandBody::SetRepeatContext { enabled: false }),
+                    serialize_body(OutboundCommandBody::SetRepeatTrack { enabled: true }),
+                ],
+            },
+            _ => vec![self.to_json()],
+        }
     }
 }
 
@@ -416,7 +497,7 @@ impl EntityEnvelope {
     /// Selects the highest-priority non-empty cover image URL.
     pub fn best_cover_url(&self) -> Option<&str> {
         let covers = &self.decorations.visual_identity.cover;
-        for preferred in ["default", "large", "xlarge", "small"] {
+        for preferred in ["large", "xlarge", "default", "small"] {
             if let Some(cover) = covers
                 .iter()
                 .find(|c| c.size.eq_ignore_ascii_case(preferred) && !c.url.trim().is_empty())
@@ -454,22 +535,114 @@ impl Default for PositionState {
 }
 
 /// Device volume state (`0..=100` and mute flag).
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VolumeState {
-    #[serde(deserialize_with = "deserialize_clamped_volume")]
     pub volume: u8,
-    #[serde(deserialize_with = "null_as_default")]
     pub is_muted: bool,
 }
 
-/// Shuffle and repeat playback toggles.
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for VolumeState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct VolumeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for VolumeVisitor {
+            type Value = VolumeState;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a volume integer or object")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(VolumeState {
+                    volume: v.min(100) as u8,
+                    is_muted: false,
+                })
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(VolumeState {
+                    volume: v.clamp(0, 100) as u8,
+                    is_muted: false,
+                })
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                let volume = if v.is_finite() {
+                    v.clamp(0.0, 100.0).round() as u8
+                } else {
+                    0
+                };
+                Ok(VolumeState {
+                    volume,
+                    is_muted: false,
+                })
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VolumeState::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(VolumeState::default())
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                deserializer.deserialize_any(self)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut state = VolumeState::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "volume" => {
+                            if let Some(num) = map.next_value::<Option<serde_json::Number>>()? {
+                                state.volume = clamp_volume_number(&num);
+                            }
+                        }
+                        "is_muted" => {
+                            state.is_muted = map.next_value::<Option<bool>>()?.unwrap_or(false);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(state)
+            }
+        }
+
+        deserializer.deserialize_any(VolumeVisitor)
+    }
+}
+
+/// Shuffle, repeat, and speed playback toggles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackOptions {
     #[serde(deserialize_with = "null_as_default")]
     pub shuffle: bool,
     pub repeat: RepeatMode,
+    #[serde(deserialize_with = "deserialize_speed")]
+    pub playback_speed: f64,
+}
+
+impl Default for PlaybackOptions {
+    fn default() -> Self {
+        Self {
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            playback_speed: 1.0,
+        }
+    }
 }
 
 /// Active playback container (album, playlist, artist, show, etc.).
@@ -478,8 +651,22 @@ pub struct PlaybackOptions {
 pub struct PlaybackContext {
     #[serde(deserialize_with = "null_as_default")]
     pub uri: String,
-    #[serde(rename = "type", deserialize_with = "null_as_default")]
+    #[serde(
+        rename = "type",
+        alias = "entity_type",
+        deserialize_with = "null_as_default"
+    )]
     pub kind: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub decorations: Decorations,
+}
+
+impl PlaybackContext {
+    /// Returns the context display name when present and non-empty.
+    pub fn name(&self) -> Option<&str> {
+        let name = self.decorations.identity.name.trim();
+        (!name.is_empty()).then_some(name)
+    }
 }
 
 /// Full player snapshot emitted by `playback_state` events.
@@ -497,7 +684,7 @@ pub struct PlaybackState {
     pub is_active: bool,
     #[serde(deserialize_with = "null_as_default")]
     pub options: PlaybackOptions,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(deserialize_with = "deserialize_available_actions")]
     pub available_actions: Vec<String>,
 }
 
@@ -517,6 +704,8 @@ pub struct QueueEntry {
 pub enum SoloistEvent {
     AuthState {
         logged_in: bool,
+        is_active: Option<bool>,
+        device_name: Option<String>,
     },
     PlaybackState(PlaybackState),
     TrackChanged {
@@ -530,13 +719,22 @@ pub enum SoloistEvent {
     DeviceChanged {
         is_active: bool,
         volume: Option<VolumeState>,
+        device_name: Option<String>,
     },
     ContextChanged {
         context: Option<PlaybackContext>,
     },
+    VolumeChanged(VolumeState),
+    OptionsChanged(PlaybackOptions),
     QueueChanged {
         previous: Vec<QueueEntry>,
         upcoming: Vec<QueueEntry>,
+    },
+    CommandResult {
+        command: String,
+    },
+    Error {
+        message: String,
     },
     Unknown {
         event_type: String,
@@ -555,6 +753,8 @@ struct RawAuthState {
     logged_in: Option<bool>,
     authenticated: Option<bool>,
     state: Option<String>,
+    is_active: Option<bool>,
+    device_name: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -599,6 +799,7 @@ struct RawDeviceChanged {
     #[serde(deserialize_with = "null_as_default")]
     is_active: bool,
     volume: Option<VolumeState>,
+    device_name: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -609,11 +810,39 @@ struct RawContextChanged {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
+struct RawVolumeChanged {
+    #[serde(deserialize_with = "null_as_default")]
+    volume: VolumeState,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawOptionsChanged {
+    #[serde(deserialize_with = "null_as_default")]
+    options: PlaybackOptions,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RawQueueChanged {
     #[serde(deserialize_with = "null_as_default")]
     previous: Vec<QueueEntry>,
     #[serde(deserialize_with = "null_as_default")]
     upcoming: Vec<QueueEntry>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawCommandResult {
+    #[serde(deserialize_with = "null_as_default")]
+    command: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawErrorEvent {
+    #[serde(deserialize_with = "null_as_default")]
+    message: String,
 }
 
 impl SoloistEvent {
@@ -635,7 +864,11 @@ impl SoloistEvent {
                                     || s.eq_ignore_ascii_case("authenticated")
                         )
                     });
-                Ok(Self::AuthState { logged_in })
+                Ok(Self::AuthState {
+                    logged_in,
+                    is_active: parsed.is_active,
+                    device_name: parsed.device_name,
+                })
             }
             "playback_state" => Ok(Self::PlaybackState(serde_json::from_str(raw)?)),
             "track_changed" => {
@@ -663,6 +896,7 @@ impl SoloistEvent {
                 Ok(Self::DeviceChanged {
                     is_active: parsed.is_active,
                     volume: parsed.volume,
+                    device_name: parsed.device_name,
                 })
             }
             "context_changed" => {
@@ -671,11 +905,31 @@ impl SoloistEvent {
                     context: parsed.context,
                 })
             }
+            "volume_changed" => {
+                let parsed: RawVolumeChanged = serde_json::from_str(raw)?;
+                Ok(Self::VolumeChanged(parsed.volume))
+            }
+            "options_changed" => {
+                let parsed: RawOptionsChanged = serde_json::from_str(raw)?;
+                Ok(Self::OptionsChanged(parsed.options))
+            }
             "queue_changed" => {
                 let parsed: RawQueueChanged = serde_json::from_str(raw)?;
                 Ok(Self::QueueChanged {
                     previous: parsed.previous,
                     upcoming: parsed.upcoming,
+                })
+            }
+            "command_result" => {
+                let parsed: RawCommandResult = serde_json::from_str(raw)?;
+                Ok(Self::CommandResult {
+                    command: parsed.command,
+                })
+            }
+            "error" => {
+                let parsed: RawErrorEvent = serde_json::from_str(raw)?;
+                Ok(Self::Error {
+                    message: parsed.message,
                 })
             }
             _ => Ok(Self::Unknown {
@@ -834,6 +1088,7 @@ mod tests {
             PlaybackOptions {
                 shuffle: false,
                 repeat: RepeatMode::Off,
+                playback_speed: 1.0,
             }
         );
     }
@@ -1027,31 +1282,59 @@ mod tests {
     fn parses_auth_state_variants() {
         assert_eq!(
             SoloistEvent::from_json(r#"{"type":"auth_state","logged_in":true}"#).unwrap(),
-            SoloistEvent::AuthState { logged_in: true }
+            SoloistEvent::AuthState {
+                logged_in: true,
+                is_active: None,
+                device_name: None,
+            }
         );
         assert_eq!(
             SoloistEvent::from_json(r#"{"type":"auth_state","logged_in":false}"#).unwrap(),
-            SoloistEvent::AuthState { logged_in: false }
+            SoloistEvent::AuthState {
+                logged_in: false,
+                is_active: None,
+                device_name: None,
+            }
         );
         assert_eq!(
             SoloistEvent::from_json(r#"{"type":"auth_state","authenticated":true}"#).unwrap(),
-            SoloistEvent::AuthState { logged_in: true }
+            SoloistEvent::AuthState {
+                logged_in: true,
+                is_active: None,
+                device_name: None,
+            }
         );
         assert_eq!(
             SoloistEvent::from_json(r#"{"type":"auth_state","state":"logged_in"}"#).unwrap(),
-            SoloistEvent::AuthState { logged_in: true }
+            SoloistEvent::AuthState {
+                logged_in: true,
+                is_active: None,
+                device_name: None,
+            }
         );
         assert_eq!(
             SoloistEvent::from_json(r#"{"type":"auth_state","state":"authenticated"}"#).unwrap(),
-            SoloistEvent::AuthState { logged_in: true }
+            SoloistEvent::AuthState {
+                logged_in: true,
+                is_active: None,
+                device_name: None,
+            }
         );
         assert_eq!(
             SoloistEvent::from_json(r#"{"type":"auth_state","state":"logged_out"}"#).unwrap(),
-            SoloistEvent::AuthState { logged_in: false }
+            SoloistEvent::AuthState {
+                logged_in: false,
+                is_active: None,
+                device_name: None,
+            }
         );
         assert_eq!(
             SoloistEvent::from_json(r#"{"type":"auth_state"}"#).unwrap(),
-            SoloistEvent::AuthState { logged_in: false }
+            SoloistEvent::AuthState {
+                logged_in: false,
+                is_active: None,
+                device_name: None,
+            }
         );
     }
 
@@ -1121,6 +1404,7 @@ mod tests {
                     volume: 42,
                     is_muted: true,
                 }),
+                device_name: None,
             }
         );
 
@@ -1130,6 +1414,7 @@ mod tests {
             SoloistEvent::DeviceChanged {
                 is_active: false,
                 volume: None,
+                device_name: None,
             }
         );
 
@@ -1140,6 +1425,7 @@ mod tests {
                 context: Some(PlaybackContext {
                     uri: "spotify:playlist:99".to_owned(),
                     kind: "playlist".to_owned(),
+                    decorations: Decorations::default(),
                 }),
             }
         );
@@ -1175,7 +1461,7 @@ mod tests {
         }"#;
         match SoloistEvent::from_json(weird_nulls).unwrap() {
             SoloistEvent::PlaybackState(st) => {
-                assert_eq!(st.status, PlaybackStatus::Idle);
+                assert_eq!(st.status, PlaybackStatus::Buffering);
                 assert!(!st.is_active);
                 assert!(st.available_actions.is_empty());
                 assert_eq!(st.position, PositionState::default());
@@ -1190,7 +1476,8 @@ mod tests {
                     st.options,
                     PlaybackOptions {
                         shuffle: false,
-                        repeat: RepeatMode::Off
+                        repeat: RepeatMode::Off,
+                        playback_speed: 1.0,
                     }
                 );
                 let item = st.item.unwrap();
@@ -1458,6 +1745,7 @@ mod tests {
                     Some(PlaybackContext {
                         uri: "spotify:playlist:mix".to_owned(),
                         kind: "playlist".to_owned(),
+                        decorations: Decorations::default(),
                     })
                 );
                 assert_eq!(st.available_actions, vec!["resume", "seek", "skip_next"]);
@@ -1471,6 +1759,7 @@ mod tests {
             PlaybackContext {
                 uri: "spotify:album:1".to_owned(),
                 kind: String::new(),
+                decorations: Decorations::default(),
             }
         );
         assert_eq!(
@@ -1478,6 +1767,7 @@ mod tests {
             PlaybackContext {
                 uri: "spotify:album:2".to_owned(),
                 kind: String::new(),
+                decorations: Decorations::default(),
             }
         );
     }

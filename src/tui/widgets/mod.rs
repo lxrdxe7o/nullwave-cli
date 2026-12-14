@@ -224,6 +224,9 @@ pub(crate) fn telemetry_status(state: &AppState, tokens: &ThemeTokens) -> (&'sta
                     .add_modifier(Modifier::BOLD),
             ),
             PlaybackStatus::Paused => ("○ paused", Style::default().fg(tokens.fg_secondary)),
+            PlaybackStatus::Buffering => {
+                ("◌ buffering", Style::default().fg(tokens.fg_secondary))
+            }
             PlaybackStatus::Idle => ("○ idle", Style::default().fg(tokens.fg_muted)),
         },
     }

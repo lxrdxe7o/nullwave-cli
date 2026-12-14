@@ -209,6 +209,7 @@ fn playback_status_str(state: Option<&PlaybackState>) -> &'static str {
         Some(st) => match st.status {
             PlaybackStatus::Playing => "playing",
             PlaybackStatus::Paused => "paused",
+            PlaybackStatus::Buffering => "buffering",
             PlaybackStatus::Idle => "idle",
         },
     }
@@ -220,6 +221,7 @@ fn playback_icon(state: Option<&PlaybackState>) -> &'static str {
         Some(st) => match st.status {
             PlaybackStatus::Playing => "▶",
             PlaybackStatus::Paused => "⏸",
+            PlaybackStatus::Buffering => "◌",
             PlaybackStatus::Idle => "■",
         },
     }
@@ -288,6 +290,7 @@ pub(super) fn format_default_line(
     let Some(item) = st.item.as_ref() else {
         return match st.status {
             PlaybackStatus::Paused => "⏸ paused".to_owned(),
+            PlaybackStatus::Buffering => "◌ buffering".to_owned(),
             _ => "■ idle".to_owned(),
         };
     };

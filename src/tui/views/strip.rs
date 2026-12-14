@@ -114,6 +114,7 @@ fn render_strip_row0(
                     .add_modifier(Modifier::BOLD),
             ),
             PlaybackStatus::Paused => ("○", Style::default().fg(tokens.fg_secondary)),
+            PlaybackStatus::Buffering => ("◌", Style::default().fg(tokens.fg_secondary)),
             PlaybackStatus::Idle => ("○", Style::default().fg(tokens.fg_muted)),
         },
     };

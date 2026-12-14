@@ -165,7 +165,7 @@ fn read_events_until<T>(
         .filter(|d| !d.is_zero())
     {
         match client.recv_timeout(remaining)? {
-            Some(SoloistEvent::AuthState { logged_in }) => {
+            Some(SoloistEvent::AuthState { logged_in, .. }) => {
                 saw_logged_in = Some(logged_in);
                 if !logged_in {
                     return Ok(WaitOutcome::Unpaired);
@@ -284,7 +284,9 @@ pub(super) fn apply_event_to_state(
             let st = slot.get_or_insert_with(Box::default);
             st.position = pos;
         }
-        SoloistEvent::DeviceChanged { is_active, volume } => {
+        SoloistEvent::DeviceChanged {
+            is_active, volume, ..
+        } => {
             let st = slot.get_or_insert_with(Box::default);
             st.is_active = is_active;
             if let Some(vol) = volume {
@@ -295,8 +297,18 @@ pub(super) fn apply_event_to_state(
             let st = slot.get_or_insert_with(Box::default);
             st.context = context;
         }
+        SoloistEvent::VolumeChanged(vol) => {
+            let st = slot.get_or_insert_with(Box::default);
+            st.volume = vol;
+        }
+        SoloistEvent::OptionsChanged(opts) => {
+            let st = slot.get_or_insert_with(Box::default);
+            st.options = opts;
+        }
         SoloistEvent::AuthState { .. }
         | SoloistEvent::QueueChanged { .. }
+        | SoloistEvent::CommandResult { .. }
+        | SoloistEvent::Error { .. }
         | SoloistEvent::Unknown { .. } => {}
     }
 }
@@ -433,7 +445,7 @@ fn run_toggle(cfg: &Config, ws_override: Option<SocketAddr>, err: &mut dyn Write
         Err(code) => return code,
     };
     let cmd = match state.status {
-        PlaybackStatus::Playing => SoloistCommand::Pause,
+        PlaybackStatus::Playing | PlaybackStatus::Buffering => SoloistCommand::Pause,
         PlaybackStatus::Paused | PlaybackStatus::Idle => SoloistCommand::Play { uri: None },
     };
     send_on_client(&mut client, &cmd, err)
@@ -846,7 +858,13 @@ fn resolve_crate_entry_from_live(
         LiveBookmarkMeta {
             raw_uri,
             is_context: opts.context,
-            explicit_name: opts.name.as_deref(),
+            explicit_name: opts.name.as_deref().or_else(|| {
+                if opts.context {
+                    state.context.as_ref().and_then(|c| c.name())
+                } else {
+                    None
+                }
+            }),
             item_title: state.item.as_ref().map(|item| item.title()),
             item_album: state.item.as_ref().and_then(|item| item.album_name()),
             item_artists: &artists,

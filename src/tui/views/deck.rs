@@ -91,6 +91,7 @@ fn render_hardware_header(frame: &mut Frame, area: Rect, state: &AppState, token
                     .add_modifier(Modifier::BOLD),
             ),
             PlaybackStatus::Paused => ("PAUSE", Style::default().fg(tokens.fg_secondary)),
+            PlaybackStatus::Buffering => ("BUFF", Style::default().fg(tokens.fg_secondary)),
             PlaybackStatus::Idle => ("IDLE", Style::default().fg(tokens.fg_muted)),
         },
     };

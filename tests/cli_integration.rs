@@ -890,7 +890,7 @@ fn play_toggle_seek_vol_shuffle_repeat_and_daemon_activate_send_expected_ws_comm
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
     }
 
-    let received = server.wait_for_commands(11, Duration::from_secs(2));
+    let received = server.wait_for_commands(12, Duration::from_secs(2));
     assert_eq!(
         received,
         vec![
@@ -899,7 +899,8 @@ fn play_toggle_seek_vol_shuffle_repeat_and_daemon_activate_send_expected_ws_comm
             serde_json::json!({"type":"command","command":"seek","position_ms":25_000}),
             serde_json::json!({"type":"command","command":"set_volume","volume":45}),
             serde_json::json!({"type":"command","command":"set_shuffle","enabled":true}),
-            serde_json::json!({"type":"command","command":"set_repeat","mode":"context"}),
+            serde_json::json!({"type":"command","command":"set_repeat_track","enabled":false}),
+            serde_json::json!({"type":"command","command":"set_repeat_context","enabled":true}),
             serde_json::json!({"type":"command","command":"skip_next"}),
             serde_json::json!({"type":"command","command":"skip_prev"}),
             serde_json::json!({"type":"command","command":"add_to_queue","uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC"}),

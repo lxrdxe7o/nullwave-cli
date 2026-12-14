@@ -177,19 +177,29 @@ fn render_stage(frame: &mut Frame, stage: Rect, state: &mut AppState, tokens: &T
     }
 
     if y < right_rect.bottom()
-        && let Some(ctx) = state.context.as_ref().filter(|c| !c.kind.is_empty())
+        && let Some(ctx) = state.context.as_ref()
     {
-        render_line(
-            frame,
-            right_rect.x,
-            y,
-            right_rect.width,
-            Line::styled(
-                truncate_display(&format!("context · {}", ctx.kind), rw),
-                Style::default().fg(tokens.fg_muted),
-            ),
-        );
-        y += 1;
+        let kind = ctx.kind.trim();
+        let name = ctx.name();
+        let ctx_line = match (kind.is_empty(), name) {
+            (false, Some(n)) => Some(format!("{kind} · {n}")),
+            (true, Some(n)) => Some(n.to_owned()),
+            (false, None) => Some(format!("context · {kind}")),
+            (true, None) => None,
+        };
+        if let Some(text) = ctx_line {
+            render_line(
+                frame,
+                right_rect.x,
+                y,
+                right_rect.width,
+                Line::styled(
+                    truncate_display(&text, rw),
+                    Style::default().fg(tokens.fg_muted),
+                ),
+            );
+            y += 1;
+        }
     }
 
     if y < right_rect.bottom() {

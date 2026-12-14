@@ -221,7 +221,11 @@ fn soloist_client_handles_timeouts_pings_non_text_and_close() {
     server.push_event(r#"{"type":"auth_state","logged_in":true}"#);
     assert_eq!(
         client.recv().unwrap(),
-        SoloistEvent::AuthState { logged_in: true }
+        SoloistEvent::AuthState {
+            logged_in: true,
+            is_active: None,
+            device_name: None,
+        }
     );
 
     client.send(&SoloistCommand::Activate).unwrap();

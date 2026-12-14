@@ -539,12 +539,17 @@ fn build_bookmark_entry(
         .as_ref()
         .map(|item| item.artists_display())
         .unwrap_or_default();
+    let explicit_name = if kind_context {
+        state.context.as_ref().and_then(|c| c.name())
+    } else {
+        None
+    };
     build_live_crate_entry(
         &state.crates,
         LiveBookmarkMeta {
             raw_uri,
             is_context: kind_context,
-            explicit_name: None,
+            explicit_name,
             item_title: state.current_item.as_ref().map(|item| item.title()),
             item_album: state
                 .current_item
@@ -726,6 +731,7 @@ mod tests {
         state.context = Some(PlaybackContext {
             uri: "spotify:album:1111111111111111111111".into(),
             kind: "album".into(),
+            decorations: Default::default(),
         });
 
         // KeyEventKind::Release must always be ignored.
@@ -826,6 +832,7 @@ mod tests {
         state.context = Some(PlaybackContext {
             uri: "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M".into(),
             kind: "playlist".into(),
+            decorations: Default::default(),
         });
         handle_key(&mut state, key(KeyCode::Char('b')), t0);
         handle_key(&mut state, key(KeyCode::Tab), t0);
@@ -983,6 +990,7 @@ mod tests {
                 options: PlaybackOptions {
                     shuffle: false,
                     repeat: RepeatMode::Off,
+                    playback_speed: 1.0,
                 },
                 ..Default::default()
             }),
@@ -1223,6 +1231,7 @@ mod tests {
         state.context = Some(PlaybackContext {
             uri: "spotify:album:1111111111111111111111".into(),
             kind: "album".into(),
+            decorations: Default::default(),
         });
         handle_key(&mut state, key(KeyCode::Char('b')), t0);
         assert_eq!(
@@ -1237,6 +1246,7 @@ mod tests {
         state.context = Some(PlaybackContext {
             uri: String::new(),
             kind: "playlist".into(),
+            decorations: Default::default(),
         });
         handle_key(&mut state, key(KeyCode::Char('b')), t0);
         assert_eq!(state.modal, ModalState::None);

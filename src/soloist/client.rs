@@ -181,11 +181,14 @@ impl SoloistClient {
         })
     }
 
-    /// Serializes and sends a command frame to Soloist.
+    /// Serializes and sends one or more command frames to Soloist.
     pub fn send(&mut self, cmd: &SoloistCommand) -> Result<(), ClientError> {
-        self.ws
-            .send(Message::text(cmd.to_json()))
-            .map_err(map_ws_err)
+        for frame in cmd.to_wire_frames() {
+            self.ws
+                .send(Message::text(frame))
+                .map_err(map_ws_err)?;
+        }
+        Ok(())
     }
 
     /// Blocks until the next parsed Soloist event arrives or the connection closes.
@@ -439,24 +442,6 @@ fn run_ws_worker(
             return;
         }
 
-        if let Err(err) = client.send(&SoloistCommand::GetQueue {
-            limit: Some(DEFAULT_QUEUE_LIMIT),
-        }) {
-            drop(client);
-            if !shutdown.load(Ordering::Acquire)
-                && !handle_worker_disconnect(
-                    err.to_string(),
-                    &mut notified_disconnected,
-                    &mut backoff,
-                    &event_tx,
-                    shutdown,
-                )
-            {
-                return;
-            }
-            continue;
-        }
-
         let keep_running = drive_connected_session(&mut client, &cmd_rx, &event_tx, shutdown);
         drop(client);
         if !keep_running {
@@ -478,6 +463,7 @@ fn drive_connected_session(
     event_tx: &Sender<WsWorkerEvent>,
     shutdown: &AtomicBool,
 ) -> bool {
+    let mut fetched_queue = false;
     while !shutdown.load(Ordering::Acquire) {
         loop {
             match cmd_rx.try_recv() {
@@ -498,7 +484,24 @@ fn drive_connected_session(
 
         match client.recv_timeout(WORKER_POLL_INTERVAL) {
             Ok(Some(event)) => {
-                let refresh_queue = matches!(event, SoloistEvent::TrackChanged { .. });
+                let refresh_queue = match &event {
+                    SoloistEvent::TrackChanged { .. } => true,
+                    SoloistEvent::AuthState { logged_in: true, .. } => {
+                        fetched_queue = true;
+                        true
+                    }
+                    SoloistEvent::AuthState {
+                        logged_in: false, ..
+                    } => {
+                        fetched_queue = false;
+                        false
+                    }
+                    SoloistEvent::PlaybackState(_) if !fetched_queue => {
+                        fetched_queue = true;
+                        true
+                    }
+                    _ => false,
+                };
                 if event_tx.send(WsWorkerEvent::Event(event)).is_err() {
                     client.close_gracefully();
                     return false;
@@ -514,6 +517,7 @@ fn drive_connected_session(
                 }
             }
             Ok(None) => {}
+            Err(ClientError::Json(_)) => continue,
             Err(err) => {
                 if shutdown.load(Ordering::Acquire) {
                     return false;
@@ -725,7 +729,14 @@ mod tests {
         assert!(ws.get_ref().written.is_empty());
 
         match read_ws_step(&mut ws, false).unwrap() {
-            ReadStep::Event(ev) => assert_eq!(*ev, SoloistEvent::AuthState { logged_in: true }),
+            ReadStep::Event(ev) => assert_eq!(
+                *ev,
+                SoloistEvent::AuthState {
+                    logged_in: true,
+                    is_active: None,
+                    device_name: None,
+                }
+            ),
             _ => panic!("expected AuthState event after EINTR and Ping"),
         }
 

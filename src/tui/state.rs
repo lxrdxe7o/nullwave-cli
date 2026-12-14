@@ -182,7 +182,14 @@ impl AppState {
     /// Applies an inbound Soloist event and returns an [`AssetRequest`] when artwork must be fetched.
     pub fn apply_soloist_event(&mut self, ev: SoloistEvent, now: Instant) -> Option<AssetRequest> {
         match ev {
-            SoloistEvent::AuthState { logged_in } => {
+            SoloistEvent::AuthState {
+                logged_in,
+                is_active,
+                device_name,
+            } => {
+                if let Some(name) = device_name.filter(|s| !s.trim().is_empty()) {
+                    self.device_name = name;
+                }
                 if !logged_in {
                     self.session = SessionState::Unpaired;
                     self.status = PlaybackStatus::Idle;
@@ -199,13 +206,22 @@ impl AppState {
                     self.clamp_quick_palette();
                     self.normalize_bookmark_modal();
                     self.clear_art(now);
-                } else if matches!(
-                    self.session,
-                    SessionState::Connecting
-                        | SessionState::Unpaired
-                        | SessionState::SetupNeeded(_)
-                ) {
-                    self.session = SessionState::PairedIdle;
+                } else {
+                    if let Some(active) = is_active {
+                        self.is_active = active;
+                    }
+                    if matches!(
+                        self.session,
+                        SessionState::Connecting
+                            | SessionState::Unpaired
+                            | SessionState::SetupNeeded(_)
+                    ) {
+                        self.session = if self.is_active {
+                            SessionState::Active
+                        } else {
+                            SessionState::PairedIdle
+                        };
+                    }
                 }
                 None
             }
@@ -240,10 +256,21 @@ impl AppState {
                 let prev_cover = self.current_cover_owned();
                 if item.is_some() {
                     self.is_active = true;
+                    let speed = if self.position.speed > 0.01 {
+                        self.position.speed
+                    } else if self.status == PlaybackStatus::Playing {
+                        if self.options.playback_speed > 0.01 {
+                            self.options.playback_speed
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        0.0
+                    };
                     self.position = PositionState {
                         position_ms: 0,
                         timestamp_ms: 0,
-                        speed: self.position.speed,
+                        speed,
                     };
                 } else {
                     self.position.position_ms = self.current_position_ms(now);
@@ -267,6 +294,15 @@ impl AppState {
                     // Freeze interpolated offset before toggling Playing -> Paused.
                     self.position.position_ms = self.current_position_ms(now);
                     self.position_synced_at = now;
+                    if status == PlaybackStatus::Playing && self.position.speed <= 0.01 {
+                        self.position.speed = if self.options.playback_speed > 0.01 {
+                            self.options.playback_speed
+                        } else {
+                            1.0
+                        };
+                    } else if matches!(status, PlaybackStatus::Paused | PlaybackStatus::Idle) {
+                        self.position.speed = 0.0;
+                    }
                 }
                 if status == PlaybackStatus::Playing {
                     self.is_active = true;
@@ -283,7 +319,14 @@ impl AppState {
                 self.position_synced_at = now;
                 None
             }
-            SoloistEvent::DeviceChanged { is_active, volume } => {
+            SoloistEvent::DeviceChanged {
+                is_active,
+                volume,
+                device_name,
+            } => {
+                if let Some(name) = device_name.filter(|s| !s.trim().is_empty()) {
+                    self.device_name = name;
+                }
                 if self.session == SessionState::Unpaired {
                     return None;
                 }
@@ -303,6 +346,20 @@ impl AppState {
                 self.normalize_bookmark_modal();
                 None
             }
+            SoloistEvent::VolumeChanged(vol) => {
+                if self.session == SessionState::Unpaired {
+                    return None;
+                }
+                self.volume = vol;
+                None
+            }
+            SoloistEvent::OptionsChanged(opts) => {
+                if self.session == SessionState::Unpaired {
+                    return None;
+                }
+                self.options = opts;
+                None
+            }
             SoloistEvent::QueueChanged { previous, upcoming } => {
                 if self.session == SessionState::Unpaired {
                     return None;
@@ -313,7 +370,13 @@ impl AppState {
                 self.clamp_quick_palette();
                 None
             }
-            SoloistEvent::Unknown { .. } => None,
+            SoloistEvent::Error { message } => {
+                if !message.trim().is_empty() {
+                    self.set_toast(format!("Soloist: {message}"), now);
+                }
+                None
+            }
+            SoloistEvent::CommandResult { .. } | SoloistEvent::Unknown { .. } => None,
         }
     }
 
@@ -916,14 +979,28 @@ mod tests {
         let mut state = AppState::new(&Config::default(), CratesStore::default(), t0);
         assert_eq!(state.session, SessionState::Connecting);
 
-        state.apply_soloist_event(SoloistEvent::AuthState { logged_in: false }, t0);
+        state.apply_soloist_event(
+            SoloistEvent::AuthState {
+                logged_in: false,
+                is_active: None,
+                device_name: None,
+            },
+            t0,
+        );
         assert_eq!(state.session, SessionState::Unpaired);
 
         // Idle PlaybackState while unpaired must not break Unpaired.
         state.apply_soloist_event(SoloistEvent::PlaybackState(PlaybackState::default()), t0);
         assert_eq!(state.session, SessionState::Unpaired);
 
-        state.apply_soloist_event(SoloistEvent::AuthState { logged_in: true }, t0);
+        state.apply_soloist_event(
+            SoloistEvent::AuthState {
+                logged_in: true,
+                is_active: None,
+                device_name: None,
+            },
+            t0,
+        );
         assert_eq!(state.session, SessionState::PairedIdle);
 
         let track = make_track(
@@ -946,7 +1023,14 @@ mod tests {
         assert_eq!(state.session, SessionState::Active);
 
         // Redundant AuthState { logged_in: true } keeps Active.
-        state.apply_soloist_event(SoloistEvent::AuthState { logged_in: true }, t0);
+        state.apply_soloist_event(
+            SoloistEvent::AuthState {
+                logged_in: true,
+                is_active: None,
+                device_name: None,
+            },
+            t0,
+        );
         assert_eq!(state.session, SessionState::Active);
 
         // Becoming inactive with no item returns to PairedIdle and clears art.
@@ -1075,6 +1159,7 @@ mod tests {
                     volume: 40,
                     is_muted: false,
                 }),
+                device_name: None,
             },
             t_deactivate,
         );
@@ -1343,7 +1428,14 @@ mod tests {
         state.pending_queue_steps = 3;
         state.available_actions = vec!["skip_next".into()];
         state.position.position_ms = 42_000;
-        state.apply_soloist_event(SoloistEvent::AuthState { logged_in: false }, t_clear);
+        state.apply_soloist_event(
+            SoloistEvent::AuthState {
+                logged_in: false,
+                is_active: None,
+                device_name: None,
+            },
+            t_clear,
+        );
         assert_eq!(state.pending_queue_steps, 0);
         assert!(state.available_actions.is_empty());
         assert_eq!(state.position.position_ms, 0);
@@ -1376,6 +1468,7 @@ mod tests {
         let ctx = PlaybackContext {
             uri: "spotify:album:2222222222222222222222".into(),
             kind: "album".into(),
+            decorations: Default::default(),
         };
 
         state.apply_soloist_event(
@@ -1442,7 +1535,14 @@ mod tests {
             kind_context: true,
             tags_input: "focus".into(),
         };
-        state.apply_soloist_event(SoloistEvent::AuthState { logged_in: false }, t0);
+        state.apply_soloist_event(
+            SoloistEvent::AuthState {
+                logged_in: false,
+                is_active: None,
+                device_name: None,
+            },
+            t0,
+        );
         assert_eq!(state.current_item, None);
         assert_eq!(state.context, None);
         assert_eq!(

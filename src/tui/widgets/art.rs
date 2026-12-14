@@ -1,5 +1,5 @@
 use ratatui::prelude::*;
-use ratatui_image::{Resize, StatefulImage};
+use ratatui_image::{FilterType, Resize, StatefulImage};
 
 use crate::tui::state::AppState;
 use crate::tui::theme::ThemeTokens;
@@ -18,40 +18,73 @@ pub fn render_bracketed_art(
         return;
     }
 
-    let inner = if brackets && area.width >= 4 && area.height >= 3 {
-        let bracket_style = Style::default().fg(tokens.hairline);
-        let right = area.right().saturating_sub(1);
-        let bottom = area.bottom().saturating_sub(1);
-        let buf = frame.buffer_mut();
-        for ((x, y), sym) in [
-            ((area.x, area.y), "┌"),
-            ((right, area.y), "┐"),
-            ((area.x, bottom), "└"),
-            ((right, bottom), "┘"),
-        ] {
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.set_symbol(sym).set_style(bracket_style);
-            }
-        }
+    let draw_brackets = brackets && area.width >= 4 && area.height >= 3;
+    let max_inner = if draw_brackets {
         Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2)
     } else {
         area
     };
 
-    if inner.width == 0 || inner.height == 0 {
+    if max_inner.width == 0 || max_inner.height == 0 {
         return;
     }
 
     if let Some(protocol) = state.art_protocol.as_mut() {
+        let resize = Resize::Scale(Some(FilterType::Triangle));
+        let rendered = protocol.size_for(resize.clone(), max_inner.into());
+        let w = rendered.width.min(max_inner.width);
+        let h = rendered.height.min(max_inner.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let img_x = max_inner
+            .x
+            .saturating_add(max_inner.width.saturating_sub(w) / 2);
+        let img_y = max_inner
+            .y
+            .saturating_add(max_inner.height.saturating_sub(h) / 2);
+        let img_rect = Rect::new(img_x, img_y, w, h);
+        if draw_brackets {
+            let bracket_rect = Rect::new(
+                img_rect.x.saturating_sub(1),
+                img_rect.y.saturating_sub(1),
+                img_rect.width + 2,
+                img_rect.height + 2,
+            );
+            draw_corner_brackets(frame, bracket_rect, tokens);
+        }
         frame.render_stateful_widget(
-            StatefulImage::default().resize(Resize::Fit(None)),
-            inner,
+            StatefulImage::default().resize(resize),
+            img_rect,
             protocol,
         );
         return;
     }
 
-    render_placeholder(frame, inner, state.is_playing(), tokens);
+    if draw_brackets {
+        draw_corner_brackets(frame, area, tokens);
+    }
+    render_placeholder(frame, max_inner, state.is_playing(), tokens);
+}
+
+fn draw_corner_brackets(frame: &mut Frame, rect: Rect, tokens: &ThemeTokens) {
+    if rect.width < 2 || rect.height < 2 {
+        return;
+    }
+    let bracket_style = Style::default().fg(tokens.hairline);
+    let right = rect.right().saturating_sub(1);
+    let bottom = rect.bottom().saturating_sub(1);
+    let buf = frame.buffer_mut();
+    for ((x, y), sym) in [
+        ((rect.x, rect.y), "┌"),
+        ((right, rect.y), "┐"),
+        ((rect.x, bottom), "└"),
+        ((right, bottom), "┘"),
+    ] {
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(sym).set_style(bracket_style);
+        }
+    }
 }
 
 fn render_placeholder(frame: &mut Frame, area: Rect, playing: bool, tokens: &ThemeTokens) {

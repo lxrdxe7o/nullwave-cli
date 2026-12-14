@@ -96,7 +96,7 @@ impl WatchConnection {
         };
 
         match ev {
-            SoloistEvent::AuthState { logged_in } => {
+            SoloistEvent::AuthState { logged_in, .. } => {
                 let was_unpaired = *unpaired;
                 *unpaired = !logged_in;
                 if !logged_in {

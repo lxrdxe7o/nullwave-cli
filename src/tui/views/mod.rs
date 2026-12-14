@@ -288,8 +288,13 @@ pub(super) fn track_meta_lines(state: &AppState) -> (String, String, Option<Stri
             (true, false) => album.to_owned(),
             (true, true) => String::new(),
         };
-        let speed_badge = ((state.position.speed - 1.0).abs() > 0.01)
-            .then(|| format!("{:.2}×", state.position.speed));
+        let display_speed = if state.position.speed > 0.01 {
+            state.position.speed
+        } else {
+            state.options.playback_speed
+        };
+        let speed_badge = (display_speed > 0.01 && (display_speed - 1.0).abs() > 0.01)
+            .then(|| format!("{display_speed:.2}×"));
         (title, subtitle, speed_badge)
     } else if state.session == SessionState::PairedIdle {
         (
@@ -846,6 +851,7 @@ mod tests {
         st.context = Some(PlaybackContext {
             uri: "spotify:album:1111111111111111111111".into(),
             kind: "album".into(),
+            decorations: Default::default(),
         });
         st.managed_daemon = true;
 
@@ -1206,6 +1212,7 @@ mod tests {
         st.context = Some(PlaybackContext {
             uri: "spotify:show:4rOoJ6Egrf8K2IrywzwOMk".into(),
             kind: "show".into(),
+            decorations: Default::default(),
         });
         st.modal = ModalState::Bookmark {
             kind_context: true,
@@ -1234,6 +1241,7 @@ mod tests {
         st.context = Some(PlaybackContext {
             uri: String::new(),
             kind: "playlist".into(),
+            decorations: Default::default(),
         });
         st.modal = ModalState::Bookmark {
             kind_context: false,

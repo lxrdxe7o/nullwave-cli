@@ -205,6 +205,9 @@ impl AppState {
                 if self.session == SessionState::Unpaired && !st.is_active && st.item.is_none() {
                     return None;
                 }
+                if self.session == SessionState::Unpaired {
+                    self.session = SessionState::PairedIdle;
+                }
                 let prev_uri = self.current_uri_owned();
                 let prev_cover = self.current_cover_owned();
                 self.status = st.status;
@@ -216,6 +219,7 @@ impl AppState {
                 self.volume = st.volume;
                 self.options = st.options;
                 self.available_actions = st.available_actions;
+                self.freeze_inactive_playback(now);
                 self.refresh_session_from_playback();
                 self.refresh_art_after_item_change(prev_uri.as_deref(), prev_cover.as_deref(), now)
             }
@@ -225,6 +229,9 @@ impl AppState {
                 }
                 let prev_uri = self.current_uri_owned();
                 let prev_cover = self.current_cover_owned();
+                if item.is_some() {
+                    self.is_active = true;
+                }
                 self.current_item = item;
                 self.position = PositionState {
                     position_ms: 0,
@@ -247,6 +254,9 @@ impl AppState {
                     self.position.position_ms = self.current_position_ms(now);
                     self.position_synced_at = now;
                 }
+                if status == PlaybackStatus::Playing {
+                    self.is_active = true;
+                }
                 self.status = status;
                 self.refresh_session_from_playback();
                 None
@@ -267,6 +277,7 @@ impl AppState {
                 if let Some(vol) = volume {
                     self.volume = vol;
                 }
+                self.freeze_inactive_playback(now);
                 self.refresh_session_from_playback();
                 None
             }
@@ -439,14 +450,30 @@ impl AppState {
             .and_then(|i| i.best_cover_url().map(str::to_owned))
     }
 
-    fn refresh_session_from_playback(&mut self) {
-        self.session =
-            if self.is_active || self.current_item.is_some() || self.status != PlaybackStatus::Idle
-            {
-                SessionState::Active
+    fn freeze_inactive_playback(&mut self, now: Instant) {
+        if !self.is_active && self.status == PlaybackStatus::Playing {
+            self.position.position_ms = self.current_position_ms(now);
+            self.position_synced_at = now;
+            self.status = if self.current_item.is_some() {
+                PlaybackStatus::Paused
             } else {
-                SessionState::PairedIdle
+                PlaybackStatus::Idle
             };
+        }
+    }
+
+    fn refresh_session_from_playback(&mut self) {
+        if matches!(
+            self.session,
+            SessionState::Unpaired | SessionState::SetupNeeded(_)
+        ) {
+            return;
+        }
+        self.session = if self.is_active {
+            SessionState::Active
+        } else {
+            SessionState::PairedIdle
+        };
     }
 
     fn clear_art(&mut self, now: Instant) {
@@ -856,6 +883,65 @@ mod tests {
         assert_eq!(state.session, SessionState::PairedIdle);
         assert!(state.art_protocol.is_none());
 
+        // PlaybackState with is_active: false even when an item is present must stay PairedIdle.
+        let paused_other_device = make_track(
+            "spotify:track:4444444444444444444444",
+            "Remote Device Track",
+            "Artist",
+            "",
+            120_000,
+        );
+        state.apply_soloist_event(
+            SoloistEvent::PlaybackState(PlaybackState {
+                status: PlaybackStatus::Paused,
+                is_active: false,
+                item: Some(paused_other_device.clone()),
+                ..Default::default()
+            }),
+            t0,
+        );
+        assert_eq!(state.session, SessionState::PairedIdle);
+        assert!(!state.is_playing());
+
+        // PlaybackState with is_active: false and status: Playing must also drop to PairedIdle and stop advancing.
+        state.apply_soloist_event(
+            SoloistEvent::PlaybackState(PlaybackState {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                item: Some(paused_other_device),
+                position: PositionState {
+                    position_ms: 15_000,
+                    timestamp_ms: 0,
+                    speed: 1.0,
+                },
+                ..Default::default()
+            }),
+            t0,
+        );
+        assert_eq!(state.session, SessionState::PairedIdle);
+        assert!(!state.is_playing());
+        assert_eq!(
+            state.current_position_ms(t0 + Duration::from_secs(10)),
+            15_000
+        );
+
+        // TrackChanged { item: Some(...) } from PairedIdle transitions to Active.
+        let started = make_track(
+            "spotify:track:5555555555555555555555",
+            "Started Here",
+            "Artist",
+            "",
+            150_000,
+        );
+        state.apply_soloist_event(
+            SoloistEvent::TrackChanged {
+                item: Some(started),
+            },
+            t0,
+        );
+        assert_eq!(state.session, SessionState::Active);
+        assert!(state.is_active);
+
         // Toast and view fade expiration via tick().
         state.set_toast("Saved", t0);
         state.start_view_fade(t0);
@@ -866,6 +952,62 @@ mod tests {
         assert!(state.toast.is_some());
         state.tick(t0 + Duration::from_secs(3));
         assert!(state.toast.is_none());
+    }
+
+    #[test]
+    fn device_changed_inactive_transitions_to_paired_idle_and_freezes_position() {
+        let t0 = Instant::now();
+        let mut state = AppState::new(&Config::default(), CratesStore::default(), t0);
+
+        let track = make_track(
+            "spotify:track:6666666666666666666666",
+            "Active Track",
+            "Artist",
+            "",
+            180_000,
+        );
+        state.apply_soloist_event(
+            SoloistEvent::PlaybackState(PlaybackState {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                item: Some(track),
+                position: PositionState {
+                    position_ms: 20_000,
+                    timestamp_ms: 0,
+                    speed: 1.0,
+                },
+                ..Default::default()
+            }),
+            t0,
+        );
+        assert_eq!(state.session, SessionState::Active);
+        assert!(state.is_playing());
+        assert_eq!(
+            state.current_position_ms(t0 + Duration::from_secs(5)),
+            25_000
+        );
+
+        // Deactivating device freezes interpolated position, leaves Playing, and transitions to PairedIdle.
+        let t_deactivate = t0 + Duration::from_secs(5);
+        state.apply_soloist_event(
+            SoloistEvent::DeviceChanged {
+                is_active: false,
+                volume: Some(VolumeState {
+                    volume: 40,
+                    is_muted: false,
+                }),
+            },
+            t_deactivate,
+        );
+        assert_eq!(state.session, SessionState::PairedIdle);
+        assert!(!state.is_active);
+        assert!(!state.is_playing());
+        assert_eq!(state.status, PlaybackStatus::Paused);
+        assert_eq!(state.volume.volume, 40);
+        assert_eq!(
+            state.current_position_ms(t_deactivate + Duration::from_secs(20)),
+            25_000
+        );
     }
 
     #[test]

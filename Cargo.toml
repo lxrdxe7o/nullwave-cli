@@ -1,0 +1,33 @@
+[package]
+name = "nullwave-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Lean terminal UI and scriptable CLI for Spotify Soloist"
+
+[lib]
+name = "nullwave"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nullwave"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+directories = "6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ratatui = "0.30"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tungstenite = { version = "0.30", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

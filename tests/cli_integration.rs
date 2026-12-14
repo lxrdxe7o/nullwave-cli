@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{MockSoloistServer, TempDir};
-use nullwave::cli::{Command, CrateAction, DaemonAction, run_cli_with_io, run_watch_with};
+use nullwave::cli::{
+    Command, CrateAction, DaemonAction, run_cli_with_io, run_init_with, run_watch_with,
+};
 use nullwave::config::{AppPaths, Config};
 use nullwave::crates_store::{CratesStore, EntityKind};
 use nullwave::soloist::client::EndpointSource;
@@ -667,7 +669,7 @@ fn watch_json_mode_and_timer_format_and_queue_list_and_daemon_status() {
             "type": "playback_state",
             "status": "playing",
             "is_active": true,
-            "position": { "position_ms": 0, "timestamp_ms": now_ms.saturating_sub(800), "speed": 1.0 },
+            "position": { "position_ms": 0, "timestamp_ms": now_ms.saturating_sub(400), "speed": 1.0 },
             "item": {
                 "uri": "spotify:track:timer1",
                 "entity_type": "track",
@@ -1120,4 +1122,474 @@ fn unpaired_auth_state_with_trailing_idle_events_returns_2_promptly_and_stays_un
     stop.store(true, Ordering::Release);
     assert_eq!(watch_thread.join().unwrap(), 0);
     server.shutdown();
+}
+
+struct FailingWriter {
+    kind: io::ErrorKind,
+    fail_on_flush: bool,
+}
+
+impl Write for FailingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.fail_on_flush {
+            Ok(buf.len())
+        } else {
+            Err(io::Error::new(self.kind, "simulated write failure"))
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.fail_on_flush {
+            Err(io::Error::new(self.kind, "simulated flush failure"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn crate_play_empty_query_exits_2_without_touching_ws() {
+    let dir = TempDir::new("crate_play_empty");
+    let paths = test_paths(&dir);
+    let cfg = test_cfg(&dir);
+    let mut input = Cursor::new(Vec::new());
+
+    // Populate a crate entry to prove empty query does not silently play entries[0].
+    assert_eq!(
+        run_cli_with_io(
+            Command::Crate {
+                action: CrateAction::Add {
+                    target: Some("spotify:album:1234567890abcdef".to_owned()),
+                    context: false,
+                    name: Some("First Entry".to_owned()),
+                    tags: vec![],
+                },
+            },
+            &cfg,
+            &paths,
+            None,
+            &mut input,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        0
+    );
+
+    let server =
+        MockSoloistServer::start(vec![r#"{"type":"auth_state","logged_in":true}"#.to_owned()]);
+
+    for query in ["", "   "] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_with_io(
+            Command::Crate {
+                action: CrateAction::Play {
+                    query: query.to_owned(),
+                    spawn: false,
+                },
+            },
+            &cfg,
+            &paths,
+            Some(server.addr()),
+            &mut input,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 2, "expected exit 2 for empty query '{query}'");
+        assert!(
+            !String::from_utf8_lossy(&err).trim().is_empty(),
+            "expected stderr message for empty query '{query}'"
+        );
+    }
+
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(server.received_commands().len(), 0);
+    server.shutdown();
+}
+
+#[test]
+fn crate_list_outputs_all_and_filters_by_tag() {
+    let dir = TempDir::new("crate_list");
+    let paths = test_paths(&dir);
+    let cfg = test_cfg(&dir);
+    let mut input = Cursor::new(Vec::new());
+
+    let mut empty_out = Vec::new();
+    assert_eq!(
+        run_cli_with_io(
+            Command::Crate {
+                action: CrateAction::List { tag: None },
+            },
+            &cfg,
+            &paths,
+            None,
+            &mut input,
+            &mut empty_out,
+            &mut Vec::new(),
+        ),
+        0
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&empty_out).trim(),
+        "No crates found."
+    );
+
+    for (uri, name, tags) in [
+        (
+            "spotify:album:1111111111111111",
+            "Ambient One",
+            vec!["ambient", "night"],
+        ),
+        (
+            "spotify:playlist:2222222222222222",
+            "Club Set",
+            vec!["techno"],
+        ),
+    ] {
+        assert_eq!(
+            run_cli_with_io(
+                Command::Crate {
+                    action: CrateAction::Add {
+                        target: Some(uri.to_owned()),
+                        context: false,
+                        name: Some(name.to_owned()),
+                        tags: tags.into_iter().map(str::to_owned).collect(),
+                    },
+                },
+                &cfg,
+                &paths,
+                None,
+                &mut input,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            ),
+            0
+        );
+    }
+
+    let mut all_out = Vec::new();
+    assert_eq!(
+        run_cli_with_io(
+            Command::Crate {
+                action: CrateAction::List { tag: None },
+            },
+            &cfg,
+            &paths,
+            None,
+            &mut input,
+            &mut all_out,
+            &mut Vec::new(),
+        ),
+        0
+    );
+    let all_text = String::from_utf8_lossy(&all_out);
+    assert!(
+        all_text.contains("Ambient One (album) [ambient, night] spotify:album:1111111111111111")
+    );
+    assert!(all_text.contains("Club Set (playlist) [techno] spotify:playlist:2222222222222222"));
+
+    let mut tag_out = Vec::new();
+    assert_eq!(
+        run_cli_with_io(
+            Command::Crate {
+                action: CrateAction::List {
+                    tag: Some("ambient".to_owned()),
+                },
+            },
+            &cfg,
+            &paths,
+            None,
+            &mut input,
+            &mut tag_out,
+            &mut Vec::new(),
+        ),
+        0
+    );
+    let tag_text = String::from_utf8_lossy(&tag_out);
+    assert!(tag_text.contains("Ambient One"));
+    assert!(!tag_text.contains("Club Set"));
+
+    let mut missing_tag_out = Vec::new();
+    assert_eq!(
+        run_cli_with_io(
+            Command::Crate {
+                action: CrateAction::List {
+                    tag: Some("jazz".to_owned()),
+                },
+            },
+            &cfg,
+            &paths,
+            None,
+            &mut input,
+            &mut missing_tag_out,
+            &mut Vec::new(),
+        ),
+        0
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&missing_tag_out).trim(),
+        "No crates found."
+    );
+}
+
+#[test]
+fn watch_broken_pipe_exits_0_and_non_broken_pipe_write_error_exits_1() {
+    let server = MockSoloistServer::start(vec![
+        r#"{"type":"auth_state","logged_in":true}"#.to_owned(),
+        playback_state_json(
+            "playing",
+            true,
+            "Pipe Track",
+            "Pipe Artist",
+            "Pipe Album",
+            "spotify:track:pipe1",
+            None,
+        ),
+    ]);
+
+    let mut broken_write = FailingWriter {
+        kind: io::ErrorKind::BrokenPipe,
+        fail_on_flush: false,
+    };
+    assert_eq!(
+        run_watch_with(
+            EndpointSource::Explicit(server.addr()),
+            false,
+            None,
+            &mut broken_write,
+            None,
+        ),
+        0
+    );
+
+    let mut broken_flush = FailingWriter {
+        kind: io::ErrorKind::BrokenPipe,
+        fail_on_flush: true,
+    };
+    assert_eq!(
+        run_watch_with(
+            EndpointSource::Explicit(server.addr()),
+            false,
+            None,
+            &mut broken_flush,
+            None,
+        ),
+        0
+    );
+
+    let mut perm_err_writer = FailingWriter {
+        kind: io::ErrorKind::PermissionDenied,
+        fail_on_flush: false,
+    };
+    let mut err = Vec::new();
+    let dir = TempDir::new("watch_write_err");
+    let paths = test_paths(&dir);
+    let cfg = test_cfg(&dir);
+    let mut input = Cursor::new(Vec::new());
+    let code = run_cli_with_io(
+        Command::Watch {
+            json: false,
+            format: None,
+        },
+        &cfg,
+        &paths,
+        Some(server.addr()),
+        &mut input,
+        &mut perm_err_writer,
+        &mut err,
+    );
+    assert_eq!(code, 1);
+    assert!(!String::from_utf8_lossy(&err).trim().is_empty());
+
+    assert_eq!(
+        run_watch_with(
+            EndpointSource::Explicit(server.addr()),
+            false,
+            None,
+            &mut FailingWriter {
+                kind: io::ErrorKind::Other,
+                fail_on_flush: true,
+            },
+            None,
+        ),
+        1
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn watch_json_with_timer_format_ticks_second_and_unpaired_recovery_waits_for_state() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let server = MockSoloistServer::start(vec![
+        r#"{"type":"auth_state","logged_in":true}"#.to_owned(),
+        serde_json::json!({
+            "type": "playback_state",
+            "status": "playing",
+            "is_active": true,
+            "position": { "position_ms": 0, "timestamp_ms": now_ms.saturating_sub(400), "speed": 1.0 },
+            "item": {
+                "uri": "spotify:track:jsontimer",
+                "entity_type": "track",
+                "decorations": {
+                    "identity": { "name": "Json Timer" },
+                    "playback": { "duration_ms": 180_000 }
+                }
+            }
+        })
+        .to_string(),
+    ]);
+
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let addr = server.addr();
+    let handle = thread::spawn(move || {
+        let mut writer = LineChannelWriter::new(tx);
+        run_watch_with(
+            EndpointSource::Explicit(addr),
+            true,
+            Some("{title} {elapsed}"),
+            &mut writer,
+            Some(&stop_w),
+        )
+    });
+
+    let line0 = recv_line_matching(&rx, Duration::from_secs(2), |l| {
+        l.contains("Json Timer 0:00")
+    });
+    let parsed0: serde_json::Value = serde_json::from_str(&line0).unwrap();
+    assert_eq!(parsed0["text"], "Json Timer 0:00");
+
+    let line1 = recv_line_matching(&rx, Duration::from_secs(2), |l| {
+        l.contains("Json Timer 0:01")
+    });
+    let parsed1: serde_json::Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(parsed1["text"], "Json Timer 0:01");
+    assert!(parsed1["elapsed_ms"].as_u64().unwrap() >= 1000);
+
+    stop.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap(), 0);
+    server.shutdown();
+
+    // Unpaired -> paired transition after initial 300ms window must not flash "idle" before PlaybackState arrives.
+    let recovery_server = MockSoloistServer::start(vec![
+        r#"{"type":"auth_state","logged_in":false}"#.to_owned(),
+    ]);
+    let (r_tx, r_rx) = mpsc::channel();
+    let r_stop = Arc::new(AtomicBool::new(false));
+    let r_stop_w = Arc::clone(&r_stop);
+    let r_addr = recovery_server.addr();
+    let r_handle = thread::spawn(move || {
+        let mut writer = LineChannelWriter::new(r_tx);
+        run_watch_with(
+            EndpointSource::Explicit(r_addr),
+            false,
+            None,
+            &mut writer,
+            Some(&r_stop_w),
+        )
+    });
+
+    assert_eq!(
+        recv_line_matching(&r_rx, Duration::from_secs(2), |l| l == "unpaired"),
+        "unpaired"
+    );
+    thread::sleep(Duration::from_millis(360));
+    recovery_server.push_event(r#"{"type":"auth_state","logged_in":true}"#);
+    assert!(
+        r_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+        "must not flash idle immediately on unpaired -> paired transition"
+    );
+    recovery_server.push_event(&playback_state_json(
+        "playing",
+        true,
+        "After Pair",
+        "Artist P",
+        "Album P",
+        "spotify:track:pair1",
+        None,
+    ));
+    let playing = recv_line_matching(&r_rx, Duration::from_secs(2), |l| l.contains("After Pair"));
+    assert!(playing.contains("Artist P"));
+
+    r_stop.store(true, Ordering::Release);
+    assert_eq!(r_handle.join().unwrap(), 0);
+    recovery_server.shutdown();
+}
+
+#[test]
+fn init_eof_cancels_without_writing_config_and_daemon_up_redacts_api_key() {
+    // 1. Immediate EOF at device prompt cancels without writing config.toml.
+    let dir1 = TempDir::new("init_eof_device");
+    let paths1 = test_paths(&dir1);
+    let mut eof_dev = Cursor::new(Vec::new());
+    let mut err1 = Vec::new();
+    let code1 = run_init_with(
+        &Config::default(),
+        &paths1,
+        &mut eof_dev,
+        &mut Vec::new(),
+        &mut err1,
+    );
+    assert_eq!(code1, 1);
+    assert!(!paths1.config_file.exists());
+
+    // 2. Immediate EOF at API key prompt cancels without writing config.toml.
+    let dir2 = TempDir::new("init_eof_key");
+    let paths2 = test_paths(&dir2);
+    let mut eof_key = Cursor::new(b"desk-speaker\n".to_vec());
+    let mut err2 = Vec::new();
+    let code2 = run_init_with(
+        &Config::default(),
+        &paths2,
+        &mut eof_key,
+        &mut Vec::new(),
+        &mut err2,
+    );
+    assert_eq!(code2, 1);
+    assert!(!paths2.config_file.exists());
+
+    // 3. Empty Enter on both prompts keeps defaults and writes config.toml.
+    let dir3 = TempDir::new("init_empty_enter_defaults");
+    let paths3 = test_paths(&dir3);
+    let mut enters = Cursor::new(b"\n\n".to_vec());
+    let code3 = run_init_with(
+        &Config::default(),
+        &paths3,
+        &mut enters,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    assert_eq!(code3, 0);
+    let saved = Config::load(&paths3.config_file).unwrap();
+    assert_eq!(saved.soloist.device_name, "nullwave");
+    assert_eq!(saved.soloist.api_key, "");
+
+    // 4. Daemon Up error path redacts configured API key.
+    let dir4 = TempDir::new("daemon_up_redact");
+    let paths4 = test_paths(&dir4);
+    let mut cfg = test_cfg(&dir4);
+    let secret = "secret-must-never-leak-in-stderr";
+    cfg.soloist.api_key = secret.to_owned();
+    cfg.soloist.ws_addr = secret.to_owned();
+    let mut err4 = Vec::new();
+    let up_code = run_cli_with_io(
+        Command::Daemon {
+            action: DaemonAction::Up,
+        },
+        &cfg,
+        &paths4,
+        None,
+        &mut Cursor::new(Vec::new()),
+        &mut Vec::new(),
+        &mut err4,
+    );
+    assert_eq!(up_code, 1);
+    let stderr_str = String::from_utf8_lossy(&err4);
+    assert!(stderr_str.contains("<redacted>"));
+    assert!(!stderr_str.contains(secret));
 }

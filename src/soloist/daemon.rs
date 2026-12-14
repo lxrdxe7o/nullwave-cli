@@ -291,7 +291,7 @@ fn search_in_path(names: &[String], path_env: Option<&OsStr>) -> Option<PathBuf>
     None
 }
 
-fn configured_data_dir(cfg: &Config) -> Option<&Path> {
+pub(crate) fn configured_data_dir(cfg: &Config) -> Option<&Path> {
     let trimmed = cfg.soloist.data_dir.trim();
     (!trimmed.is_empty()).then(|| Path::new(trimmed))
 }

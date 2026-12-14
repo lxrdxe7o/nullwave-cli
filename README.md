@@ -19,7 +19,7 @@
 3. **Personal Soloist API key** exported as `SOLOIST_API_KEY` or saved via `nullwave init`.
 
 > [!NOTE]
-> **90-day Soloist build lifespan:** Official Soloist builds expire 90 days after their build date (`soloist --version` / exit code `10`). `nullwave` checks expiry automatically and shows a header warning within 14 days of expiration.
+> **90-day Soloist build lifespan:** Official Soloist builds expire 90 days after their build date (`soloist --version` / exit code `10`). `nullwave` checks expiry automatically and shows a warning in the **`Signal`** and **`Deck`** headers within 14 days of expiration.
 
 > [!TIP]
 > **Intel Macs & headless machines:** Official macOS Soloist builds target Apple Silicon. If you're on an Intel Mac or want playback on a remote Linux/Apple Silicon host, run `soloist` there, forward the loopback WebSocket port over SSH, and pass `--ws`:
@@ -45,14 +45,21 @@ cargo build --release
 
 ### 2. Configure Your API Key
 
-Run the interactive wizard (writes `config.toml` with `0600` permissions on Unix) or export the environment variable directly:
+Provide your Soloist API key using **either** option:
 
-```bash
-export SOLOIST_API_KEY="your-personal-soloist-key"
-nullwave init
-```
+- **Option A — Environment variable (nothing written to disk):**
 
-`SOLOIST_API_KEY` in the environment always takes precedence over `soloist.api_key` in `config.toml`.
+  ```bash
+  export SOLOIST_API_KEY="your-personal-soloist-key"
+  ```
+
+- **Option B — Interactive setup wizard (saves `0600` `config.toml` on Unix):**
+
+  ```bash
+  nullwave init
+  ```
+
+`SOLOIST_API_KEY` in the environment always takes precedence over `soloist.api_key` in `config.toml` if both are set.
 
 ### 3. Launch & Pair via Spotify Connect
 
@@ -183,9 +190,9 @@ set -g status-right '#(nullwave now --format "{icon} {title} — {artist}")  %H:
 | --- | --- |
 | **Linux** | `$XDG_CONFIG_HOME/nullwave/` (`~/.config/nullwave/`) |
 | **macOS** | `~/Library/Application Support/nullwave/` (or `$XDG_CONFIG_HOME/nullwave/` if absolute) |
-| **Windows** | `%APPDATA%\nullwave\` |
+| **Windows** | `%APPDATA%\nullwave\config\` |
 
-Override paths with `--config <PATH>` or `NULLWAVE_CONFIG`. Example `config.toml`:
+Pass `--config <PATH>` or set `NULLWAVE_CONFIG` to override `config.toml` and place `crates.toml` beside it; cover cache (`cache`), logs (`soloist.log`), and PID files (`soloist.pid`) stay in the OS app cache, state, and runtime directories. Example `config.toml`:
 
 ```toml
 [soloist]

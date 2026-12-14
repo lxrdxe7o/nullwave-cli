@@ -854,6 +854,22 @@ fn terminate_pid(pid: u32) -> bool {
     )
 }
 
+fn read_live_managed_pid_with(
+    paths: &AppPaths,
+    is_running: impl Fn(u32, &str) -> bool,
+) -> Option<u32> {
+    fs::read_to_string(&paths.pid_file)
+        .ok()
+        .and_then(|raw| parse_pid_line(&raw))
+        .filter(|(pid, expected)| is_running(*pid, expected))
+        .map(|(pid, _)| pid)
+}
+
+/// Returns `true` when `paths.pid_file` references a live managed `soloist` process.
+pub(crate) fn has_live_managed_daemon(paths: &AppPaths) -> bool {
+    read_live_managed_pid_with(paths, is_managed_pid_running).is_some()
+}
+
 /// Queries live reachability, managed PID liveness, and local binary expiry without spawning.
 pub fn daemon_status(cfg: &Config, paths: &AppPaths) -> DaemonStatus {
     let data_dir = configured_data_dir(cfg);
@@ -864,11 +880,7 @@ pub fn daemon_status(cfg: &Config, paths: &AppPaths) -> DaemonStatus {
             && TcpStream::connect_timeout(&candidate, Duration::from_millis(150)).is_ok())
         .then_some(candidate)
     });
-    let managed_pid = fs::read_to_string(&paths.pid_file)
-        .ok()
-        .and_then(|raw| parse_pid_line(&raw))
-        .filter(|(pid, expected)| is_managed_pid_running(*pid, expected))
-        .map(|(pid, _)| pid);
+    let managed_pid = read_live_managed_pid_with(paths, is_managed_pid_running);
     let expiry = probe_local_binary_expiry(cfg);
 
     DaemonStatus {
@@ -1494,5 +1506,24 @@ mod tests {
             }
         ));
         assert!(!force_called.get());
+    }
+
+    #[test]
+    fn has_live_managed_daemon_validates_pid_file_and_liveness() {
+        let dir = TempTestDir::new("has_live_daemon");
+        let paths = test_paths(dir.path());
+        fs::create_dir_all(paths.pid_file.parent().unwrap()).unwrap();
+
+        assert!(!has_live_managed_daemon(&paths));
+
+        fs::write(&paths.pid_file, "0\nsoloist\n").unwrap();
+        assert!(!has_live_managed_daemon(&paths));
+
+        fs::write(&paths.pid_file, "7777\nsoloist\n").unwrap();
+        assert_eq!(
+            read_live_managed_pid_with(&paths, |p, e| p == 7777 && e == "soloist"),
+            Some(7777)
+        );
+        assert_eq!(read_live_managed_pid_with(&paths, |_, _| false), None);
     }
 }

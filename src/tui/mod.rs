@@ -5,11 +5,12 @@ pub mod views;
 pub mod widgets;
 
 use std::error::Error;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::panic;
 use std::path::Path;
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ use crate::config::{AppPaths, ArtProtocol, Config, ViewMode};
 use crate::crates_store::CratesStore;
 use crate::soloist::client::{EndpointSource, WsWorkerEvent, discover_ws_addr, spawn_ws_worker};
 use crate::soloist::daemon::{
-    DaemonError, ExpiryStatus, configured_data_dir, daemon_status, ensure_daemon_running,
+    DaemonError, ExpiryStatus, configured_data_dir, ensure_daemon_running, has_live_managed_daemon,
     stop_managed_daemon,
 };
 use crate::soloist::{PlaybackStatus, SoloistCommand};
@@ -43,6 +44,7 @@ const QUEUE_STEP_INTERVAL: Duration = Duration::from_millis(60);
 const EVENT_BATCH_LIMIT: usize = 64;
 
 static PANIC_HOOK_ONCE: Once = Once::new();
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Extension hook invoked after each rendered frame for v2+ post-processing effects.
 pub trait PostRenderHook {
@@ -75,6 +77,22 @@ pub fn compute_wait_timeout_at(state: &AppState, now: Instant) -> Option<Duratio
     }
 }
 
+fn run_tui_tty_check(stdin_tty: bool, stdout_tty: bool) -> io::Result<()> {
+    if stdin_tty && stdout_tty {
+        return Ok(());
+    }
+    let detail = match (stdin_tty, stdout_tty) {
+        (false, false) => "stdin and stdout are not TTYs",
+        (false, true) => "stdin is not a TTY",
+        (true, false) => "stdout is not a TTY",
+        (true, true) => unreachable!(),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("nullwave TUI requires an interactive terminal ({detail})"),
+    ))
+}
+
 /// Runs the interactive `nullwave` terminal UI until the user exits or a terminal error occurs.
 pub fn run_tui(
     cfg: Config,
@@ -83,7 +101,9 @@ pub fn run_tui(
     ws_override: Option<SocketAddr>,
     force_strip: bool,
 ) -> Result<(), Box<dyn Error>> {
-    // Probe terminal image capabilities before enabling raw mode or spawning the stdin reader.
+    run_tui_tty_check(io::stdin().is_terminal(), io::stdout().is_terminal())?;
+
+    // Probe terminal image capabilities before entering alternate screen or spawning the stdin reader.
     let picker = init_picker(cfg.ui.art_protocol);
 
     let mut startup_toast: Option<String> = None;
@@ -109,55 +129,55 @@ pub fn run_tui(
     let mut cmd_tx: Option<Sender<SoloistCommand>> = None;
     let mut asset_tx: Option<Sender<AssetRequest>> = None;
 
-    match ensure_daemon_running(&cfg, &paths, ws_override) {
-        Ok((addr, expiry)) => {
-            match expiry {
-                ExpiryStatus::ExpiringSoon { days_remaining } => {
-                    state.expiry_warning = Some(format!("soloist expires in {days_remaining}d"));
-                }
-                ExpiryStatus::Expired { days_overdue } => {
-                    state.expiry_warning = Some(format!("soloist expired {days_overdue}d ago"));
-                }
-                ExpiryStatus::Valid { .. } | ExpiryStatus::Unknown => {}
-            }
-            state.managed_daemon =
-                ws_override.is_none() && daemon_status(&cfg, &paths).managed_pid.is_some();
-
-            let data_dir = configured_data_dir(&cfg);
-            let ws_source = if ws_override.is_some() || discover_ws_addr(data_dir).is_none() {
-                EndpointSource::Explicit(addr)
-            } else {
-                EndpointSource::Discovery(data_dir.map(Path::to_path_buf))
-            };
-
-            let (ws_out_tx, ws_out_rx) = mpsc::channel();
-            spawn_bridge(
-                "nullwave-ws-bridge",
-                ws_out_rx,
-                event_tx.clone(),
-                AppEvent::Ws,
-            );
-            let worker = spawn_ws_worker(ws_source, ws_out_tx);
-            cmd_tx = Some(worker.cmd_tx.clone());
-            ws_worker = Some(worker);
-
-            let (asset_out_tx, asset_out_rx) = mpsc::channel();
-            spawn_bridge(
-                "nullwave-asset-bridge",
-                asset_out_rx,
-                event_tx.clone(),
-                AppEvent::Asset,
-            );
-            asset_tx = Some(spawn_asset_worker(paths.cache_dir.clone(), asset_out_tx));
-        }
-        Err(err) => {
-            state.session = SessionState::SetupNeeded(format_daemon_setup_error(&err, &cfg));
-        }
-    }
-
     let loop_result = (|| -> Result<bool, Box<dyn Error>> {
+        match ensure_daemon_running(&cfg, &paths, ws_override) {
+            Ok((addr, expiry)) => {
+                match expiry {
+                    ExpiryStatus::ExpiringSoon { days_remaining } => {
+                        state.expiry_warning =
+                            Some(format!("soloist expires in {days_remaining}d"));
+                    }
+                    ExpiryStatus::Expired { days_overdue } => {
+                        state.expiry_warning = Some(format!("soloist expired {days_overdue}d ago"));
+                    }
+                    ExpiryStatus::Valid { .. } | ExpiryStatus::Unknown => {}
+                }
+                state.managed_daemon = ws_override.is_none() && has_live_managed_daemon(&paths);
+
+                let data_dir = configured_data_dir(&cfg);
+                let ws_source = if ws_override.is_some() || discover_ws_addr(data_dir).is_none() {
+                    EndpointSource::Explicit(addr)
+                } else {
+                    EndpointSource::Discovery(data_dir.map(Path::to_path_buf))
+                };
+
+                let (ws_out_tx, ws_out_rx) = mpsc::channel();
+                spawn_bridge(
+                    "nullwave-ws-bridge",
+                    ws_out_rx,
+                    event_tx.clone(),
+                    AppEvent::Ws,
+                )?;
+                let worker = spawn_ws_worker(ws_source, ws_out_tx);
+                cmd_tx = Some(worker.cmd_tx.clone());
+                ws_worker = Some(worker);
+
+                let (asset_out_tx, asset_out_rx) = mpsc::channel();
+                spawn_bridge(
+                    "nullwave-asset-bridge",
+                    asset_out_rx,
+                    event_tx.clone(),
+                    AppEvent::Asset,
+                )?;
+                asset_tx = Some(spawn_asset_worker(paths.cache_dir.clone(), asset_out_tx));
+            }
+            Err(err) => {
+                state.session = SessionState::SetupNeeded(format_daemon_setup_error(&err, &cfg));
+            }
+        }
+
         let mut guard = TerminalGuard::enter()?;
-        spawn_input_thread(event_tx);
+        spawn_input_thread(event_tx)?;
         let mut hook = NoopPostRenderHook;
         let mut loop_state = LoopSetup {
             picker: &picker,
@@ -168,12 +188,7 @@ pub fn run_tui(
             asset_tx: asset_tx.as_ref(),
             event_rx: &event_rx,
         };
-        Ok(run_event_loop(
-            &mut guard.terminal,
-            &mut state,
-            &mut loop_state,
-            &mut hook,
-        )?)
+        run_event_loop(&mut guard.terminal, &mut state, &mut loop_state, &mut hook)
     })();
 
     drop(asset_tx);
@@ -194,8 +209,15 @@ enum AppEvent {
     Key(KeyEvent),
     Paste(String),
     Resize,
+    InputClosed(String),
     Ws(WsWorkerEvent),
     Asset(AssetReady),
+}
+
+enum EventOutcome {
+    Continue,
+    Quit { stop_daemon: bool },
+    InputClosed(String),
 }
 
 struct LoopSetup<'a> {
@@ -248,6 +270,7 @@ impl TerminalGuard {
             }
         };
         let _ = terminal.clear();
+        TERMINAL_ACTIVE.store(true, Ordering::Release);
         Ok(Self {
             terminal,
             bracketed_paste,
@@ -257,6 +280,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        TERMINAL_ACTIVE.store(false, Ordering::Release);
         let _ = self.terminal.show_cursor();
         if self.bracketed_paste {
             let _ = crossterm::execute!(self.terminal.backend_mut(), DisableBracketedPaste);
@@ -272,18 +296,62 @@ fn restore_terminal_best_effort() {
     let _ = disable_raw_mode();
 }
 
+fn run_panic_cleanup_if_active(active: &AtomicBool, cleanup: impl FnOnce()) {
+    if active.swap(false, Ordering::AcqRel) {
+        cleanup();
+    }
+}
+
 fn install_panic_hook() {
     PANIC_HOOK_ONCE.call_once(|| {
         let prior = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            restore_terminal_best_effort();
+            run_panic_cleanup_if_active(&TERMINAL_ACTIVE, restore_terminal_best_effort);
             prior(info);
         }));
     });
 }
 
+struct ProbeRawModeGuard<F: FnOnce()> {
+    enabled: bool,
+    disable: Option<F>,
+}
+
+fn disable_raw_mode_best_effort() {
+    let _ = disable_raw_mode();
+}
+
+impl ProbeRawModeGuard<fn()> {
+    fn enter() -> Self {
+        Self::enter_with(enable_raw_mode, disable_raw_mode_best_effort)
+    }
+}
+
+impl<F: FnOnce()> ProbeRawModeGuard<F> {
+    fn enter_with(enable: impl FnOnce() -> io::Result<()>, disable: F) -> Self {
+        Self {
+            enabled: enable().is_ok(),
+            disable: Some(disable),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for ProbeRawModeGuard<F> {
+    fn drop(&mut self) {
+        if self.enabled
+            && let Some(disable) = self.disable.take()
+        {
+            disable();
+        }
+    }
+}
+
 fn init_picker(protocol: ArtProtocol) -> Picker {
-    init_picker_with(protocol, Picker::from_query_stdio)
+    init_picker_with(protocol, || {
+        // Snapshot clean termios via crossterm so stdio probing never leaks !ICANON | !ECHO.
+        let _raw = ProbeRawModeGuard::enter();
+        Picker::from_query_stdio()
+    })
 }
 
 fn init_picker_with<F>(protocol: ArtProtocol, query_stdio: F) -> Picker
@@ -307,33 +375,44 @@ where
     picker
 }
 
-fn spawn_input_thread(event_tx: Sender<AppEvent>) {
-    let _ = thread::Builder::new()
+fn spawn_input_thread(event_tx: Sender<AppEvent>) -> io::Result<()> {
+    thread::Builder::new()
         .name("nullwave-input".into())
         .spawn(move || {
-            loop {
-                match crossterm::event::read() {
-                    Ok(Event::Key(key)) => {
-                        if event_tx.send(AppEvent::Key(key)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Event::Paste(text)) => {
-                        if event_tx.send(AppEvent::Paste(text)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Event::Resize(_, _)) => {
-                        if event_tx.send(AppEvent::Resize).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+            run_input_reader(crossterm::event::read, &event_tx);
+        })?;
+    Ok(())
+}
+
+fn run_input_reader<F>(mut read_event: F, event_tx: &Sender<AppEvent>)
+where
+    F: FnMut() -> io::Result<Event>,
+{
+    loop {
+        match read_event() {
+            Ok(Event::Key(key)) => {
+                if event_tx.send(AppEvent::Key(key)).is_err() {
+                    break;
                 }
             }
-        });
+            Ok(Event::Paste(text)) => {
+                if event_tx.send(AppEvent::Paste(text)).is_err() {
+                    break;
+                }
+            }
+            Ok(Event::Resize(_, _)) => {
+                if event_tx.send(AppEvent::Resize).is_err() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                let _ = event_tx.send(AppEvent::InputClosed(err.to_string()));
+                break;
+            }
+        }
+    }
 }
 
 fn spawn_bridge<T: Send + 'static>(
@@ -341,14 +420,15 @@ fn spawn_bridge<T: Send + 'static>(
     rx: Receiver<T>,
     tx: Sender<AppEvent>,
     map: fn(T) -> AppEvent,
-) {
-    let _ = thread::Builder::new().name(name.into()).spawn(move || {
+) -> io::Result<()> {
+    thread::Builder::new().name(name.into()).spawn(move || {
         while let Ok(item) = rx.recv() {
             if tx.send(map(item)).is_err() {
                 break;
             }
         }
-    });
+    })?;
+    Ok(())
 }
 
 fn run_event_loop<B: Backend>(
@@ -356,7 +436,10 @@ fn run_event_loop<B: Backend>(
     state: &mut AppState,
     setup: &mut LoopSetup<'_>,
     hook: &mut impl PostRenderHook,
-) -> Result<bool, B::Error> {
+) -> Result<bool, Box<dyn Error>>
+where
+    B::Error: Error + 'static,
+{
     let mut last_frame_at = Instant::now();
     let mut next_step_at: Option<Instant> = None;
     let mut has_connected = false;
@@ -403,18 +486,25 @@ fn run_event_loop<B: Backend>(
                 has_connected: &mut has_connected,
                 disconnect_toast_shown: &mut disconnect_toast_shown,
             };
-            if let Some(stop_daemon) = process_app_event(first_ev, state, &mut ctx, batch_now) {
-                return Ok(stop_daemon);
+            match process_app_event(first_ev, state, &mut ctx, batch_now) {
+                EventOutcome::Continue => {}
+                EventOutcome::Quit { stop_daemon } => return Ok(stop_daemon),
+                EventOutcome::InputClosed(reason) => {
+                    return Err(io::Error::other(format!("terminal input closed: {reason}")).into());
+                }
             }
             for _ in 0..EVENT_BATCH_LIMIT {
                 match setup.event_rx.try_recv() {
-                    Ok(queued) => {
-                        if let Some(stop_daemon) =
-                            process_app_event(queued, state, &mut ctx, batch_now)
-                        {
-                            return Ok(stop_daemon);
+                    Ok(queued) => match process_app_event(queued, state, &mut ctx, batch_now) {
+                        EventOutcome::Continue => {}
+                        EventOutcome::Quit { stop_daemon } => return Ok(stop_daemon),
+                        EventOutcome::InputClosed(reason) => {
+                            return Err(io::Error::other(format!(
+                                "terminal input closed: {reason}"
+                            ))
+                            .into());
                         }
-                    }
+                    },
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return Ok(false),
                 }
@@ -491,14 +581,25 @@ fn process_app_event(
     state: &mut AppState,
     ctx: &mut LoopCtx<'_>,
     now: Instant,
-) -> Option<bool> {
+) -> EventOutcome {
     match ev {
         AppEvent::Key(key) => {
             let actions = handle_key(state, key, now);
-            return apply_ui_actions(actions, state, ctx.paths, ctx.cmd_tx, ctx.next_step_at, now);
+            return match apply_ui_actions(
+                actions,
+                state,
+                ctx.paths,
+                ctx.cmd_tx,
+                ctx.next_step_at,
+                now,
+            ) {
+                Some(stop_daemon) => EventOutcome::Quit { stop_daemon },
+                None => EventOutcome::Continue,
+            };
         }
         AppEvent::Paste(text) => handle_paste(state, &text, now),
         AppEvent::Resize => {}
+        AppEvent::InputClosed(reason) => return EventOutcome::InputClosed(reason),
         AppEvent::Ws(WsWorkerEvent::Connected(_)) => {
             *ctx.has_connected = true;
             state.session = SessionState::Connecting;
@@ -545,7 +646,7 @@ fn process_app_event(
             }
         }
     }
-    None
+    EventOutcome::Continue
 }
 
 fn apply_ui_actions(
@@ -1291,6 +1392,112 @@ mod tests {
         let stop_daemon = run_event_loop(&mut term, &mut st, &mut setup, &mut hook).unwrap();
         assert!(!stop_daemon);
         assert_eq!(hook.0, 1);
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            SoloistCommand::Play { uri: None }
+        );
+    }
+
+    #[test]
+    fn non_tty_check_fails_fast_when_stdin_or_stdout_is_not_tty() {
+        assert!(run_tui_tty_check(true, true).is_ok());
+
+        for (stdin_tty, stdout_tty) in [(false, true), (true, false), (false, false)] {
+            let err = run_tui_tty_check(stdin_tty, stdout_tty).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert!(err.to_string().contains("TTY"));
+        }
+
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            let dir = ScopedDir::new("non_tty_run_tui");
+            let err = run_tui(Config::default(), dir.paths(), None, None, false).unwrap_err();
+            assert!(err.to_string().contains("TTY"));
+        }
+    }
+
+    #[test]
+    fn probe_raw_mode_guard_restores_on_ok_err_and_skips_when_enable_fails() {
+        use std::cell::Cell;
+
+        let disabled = Cell::new(0usize);
+        {
+            let _guard =
+                ProbeRawModeGuard::enter_with(|| Ok(()), || disabled.set(disabled.get() + 1));
+            assert_eq!(disabled.get(), 0);
+        }
+        assert_eq!(disabled.get(), 1);
+
+        let disabled_on_err = Cell::new(0usize);
+        {
+            let _guard = ProbeRawModeGuard::enter_with(
+                || Err(io::Error::other("not a tty")),
+                || disabled_on_err.set(disabled_on_err.get() + 1),
+            );
+        }
+        assert_eq!(disabled_on_err.get(), 0);
+    }
+
+    #[test]
+    fn panic_hook_cleanup_runs_only_when_terminal_active_and_clears_flag() {
+        let active = AtomicBool::new(false);
+        let mut cleanups = 0usize;
+        run_panic_cleanup_if_active(&active, || cleanups += 1);
+        assert_eq!(cleanups, 0);
+
+        active.store(true, Ordering::Release);
+        run_panic_cleanup_if_active(&active, || cleanups += 1);
+        assert_eq!(cleanups, 1);
+        assert!(!active.load(Ordering::Acquire));
+
+        // Second panic does not re-run restoration.
+        run_panic_cleanup_if_active(&active, || cleanups += 1);
+        assert_eq!(cleanups, 1);
+    }
+
+    #[test]
+    fn input_reader_emits_input_closed_on_fatal_error_and_loop_exits_without_hanging() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
+        };
+        use std::collections::VecDeque;
+
+        let mut events = VecDeque::from([
+            Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR")),
+            Ok(Event::Key(KeyEvent {
+                code: KeyCode::Char(' '),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Press,
+                state: KeyEventState::NONE,
+            })),
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stdin closed")),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        // Keep an extra sender clone alive to prove InputClosed exits even if ws-bridge stays open.
+        let _keep_alive = tx.clone();
+
+        run_input_reader(|| events.pop_front().expect("unexpected extra read"), &tx);
+
+        let dir = ScopedDir::new("input_closed");
+        let paths = dir.paths();
+        let cfg = Config::default();
+        let picker = Picker::halfblocks();
+        let mut st = AppState::new(&cfg, CratesStore::default(), Instant::now());
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (asset_tx, _asset_rx) = mpsc::channel();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut setup = LoopSetup {
+            picker: &picker,
+            paths: &paths,
+            cfg: &cfg,
+            force_strip: false,
+            cmd_tx: Some(&cmd_tx),
+            asset_tx: Some(&asset_tx),
+            event_rx: &rx,
+        };
+        let mut hook = NoopPostRenderHook;
+
+        let err = run_event_loop(&mut term, &mut st, &mut setup, &mut hook).unwrap_err();
+        assert!(err.to_string().contains("stdin closed"));
         assert_eq!(
             cmd_rx.try_recv().unwrap(),
             SoloistCommand::Play { uri: None }

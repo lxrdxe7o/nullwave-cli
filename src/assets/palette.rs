@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use image::{DynamicImage, imageops::FilterType};
+use image::{DynamicImage, GenericImageView};
 
 /// Calm, legible muted accent used when cover art is absent or empty.
 pub const DEFAULT_ACCENT: Rgb = Rgb {
@@ -48,27 +48,29 @@ pub fn extract_accent(img: &DynamicImage) -> Rgb {
         return DEFAULT_ACCENT;
     }
 
-    let thumb_owned;
-    let thumb = if w > 32 || h > 32 {
-        thumb_owned = img.resize_exact(w.min(32), h.min(32), FilterType::Nearest);
-        &thumb_owned
-    } else {
-        img
-    };
-
-    let rgba = thumb.to_rgba8();
+    let cols = w.min(32);
+    let rows = h.min(32);
     let mut buckets: HashMap<u16, Bucket> = HashMap::with_capacity(64);
-    for px in rgba.pixels() {
-        if px[3] < 32 {
-            continue;
+    let mut opaque_count: u32 = 0;
+
+    for row in 0..rows {
+        let y = (((u64::from(row) * 2 + 1) * u64::from(h)) / (2 * u64::from(rows))) as u32;
+        for col in 0..cols {
+            let x = (((u64::from(col) * 2 + 1) * u64::from(w)) / (2 * u64::from(cols))) as u32;
+            let px = img.get_pixel(x, y).0;
+            if px[3] < 32 {
+                continue;
+            }
+            opaque_count += 1;
+            let key = ((u16::from(px[0] >> 4)) << 8)
+                | ((u16::from(px[1] >> 4)) << 4)
+                | u16::from(px[2] >> 4);
+            let entry = buckets.entry(key).or_default();
+            entry.count += 1;
+            entry.r_sum += u32::from(px[0]);
+            entry.g_sum += u32::from(px[1]);
+            entry.b_sum += u32::from(px[2]);
         }
-        let key =
-            ((u16::from(px[0] >> 4)) << 8) | ((u16::from(px[1] >> 4)) << 4) | u16::from(px[2] >> 4);
-        let entry = buckets.entry(key).or_default();
-        entry.count += 1;
-        entry.r_sum += u32::from(px[0]);
-        entry.g_sum += u32::from(px[1]);
-        entry.b_sum += u32::from(px[2]);
     }
 
     if buckets.is_empty() {
@@ -77,6 +79,8 @@ pub fn extract_accent(img: &DynamicImage) -> Rgb {
 
     let mut best_chromatic: Option<(f32, Rgb)> = None;
     let mut best_neutral: Option<(u32, Rgb)> = None;
+    let min_count = (opaque_count / 100).max(1);
+    let min_chromatic_mass = (opaque_count as f32) * 0.005;
 
     for bucket in buckets.values() {
         let rgb = Rgb {
@@ -84,9 +88,9 @@ pub fn extract_accent(img: &DynamicImage) -> Rgb {
             g: (bucket.g_sum / bucket.count) as u8,
             b: (bucket.b_sum / bucket.count) as u8,
         };
-        let (_, sat, _, chroma) = rgb_to_hsl(rgb);
-        if chroma >= ACHROMATIC_CHROMA {
-            let score = sat * (bucket.count as f32);
+        let (_, _, _, chroma) = rgb_to_hsl(rgb);
+        let score = chroma * (bucket.count as f32);
+        if chroma >= ACHROMATIC_CHROMA && bucket.count >= min_count && score >= min_chromatic_mass {
             if best_chromatic.is_none_or(|(best, _)| score > best) {
                 best_chromatic = Some((score, rgb));
             }
@@ -452,5 +456,22 @@ mod tests {
         assert_eq!(morph.sample(t0 + Duration::from_millis(100)), mid);
         assert_eq!(morph.sample(t0 + Duration::from_millis(200)), third);
         assert!(!morph.is_active());
+    }
+
+    #[test]
+    fn monochrome_cover_with_dark_noise_pixels_stays_neutral() {
+        for base_rgb in [[128, 128, 128], [0, 0, 0]] {
+            let mut img = RgbImage::from_pixel(32, 32, image::Rgb(base_rgb));
+            img.put_pixel(0, 0, image::Rgb([14, 0, 0]));
+            img.put_pixel(31, 31, image::Rgb([14, 0, 0]));
+            let accent = extract_accent(&DynamicImage::ImageRgb8(img));
+            let luma = relative_luma(accent);
+            assert!(
+                (85.0..=215.0).contains(&luma),
+                "accent {accent:?} luma {luma} unreadable"
+            );
+            assert_eq!(accent.r, accent.g, "expected neutral gray, got {accent:?}");
+            assert_eq!(accent.g, accent.b, "expected neutral gray, got {accent:?}");
+        }
     }
 }

@@ -9,13 +9,15 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use image::DynamicImage;
+use image::{DynamicImage, ImageReader, Limits};
 
 use crate::config::write_atomic;
 use palette::{Rgb, extract_accent};
 
 const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 4096;
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Request queued to the cover art background worker.
@@ -68,7 +70,10 @@ impl CoverCache {
     }
 
     fn load_valid(&mut self, path: &Path) -> Option<(DynamicImage, Rgb)> {
-        let meta = fs::metadata(path).ok()?;
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
         if meta.len() > MAX_COVER_BYTES as u64 {
             let _ = fs::remove_file(path);
             self.access_seq.remove(path);
@@ -80,7 +85,7 @@ impl CoverCache {
             self.access_seq.remove(path);
             return None;
         }
-        match image::load_from_memory(&bytes) {
+        match decode_cover_image(&bytes) {
             Ok(img) => {
                 // Refresh both filesystem mtime and in-process sequence for deterministic LRU.
                 if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
@@ -111,7 +116,7 @@ impl CoverCache {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
-        let mut cached: Vec<(SystemTime, u64, PathBuf)> = entries
+        let mut cached: Vec<(u64, SystemTime, PathBuf)> = entries
             .filter_map(|res| {
                 let entry = res.ok()?;
                 if !is_cover_cache_file(&entry.file_name()) {
@@ -126,18 +131,15 @@ impl CoverCache {
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let seq = self.access_seq.get(&path).copied().unwrap_or(0);
-                Some((mtime, seq, path))
+                Some((seq, mtime, path))
             })
             .collect();
 
         if cached.len() <= self.max_entries {
             return;
         }
-        cached.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
+        // Order by in-process seq first (untouched entries have seq=0 and fall back to mtime).
+        cached.sort();
         let evict_count = cached.len() - self.max_entries;
         for (_, _, path) in cached.into_iter().take(evict_count) {
             let _ = fs::remove_file(&path);
@@ -186,6 +188,18 @@ pub(crate) fn is_supported_http_url(url: &str) -> bool {
     !host.is_empty() && !host.chars().any(char::is_whitespace)
 }
 
+pub(crate) fn decode_cover_image(bytes: &[u8]) -> Result<DynamicImage, AssetError> {
+    let mut reader = ImageReader::new(io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| AssetError::Decode)?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    reader.decode().map_err(|_| AssetError::Decode)
+}
+
 pub(crate) fn fetch_and_decode_with<F>(
     cache: &mut CoverCache,
     cover_url: &str,
@@ -208,7 +222,7 @@ where
         return Err(AssetError::Oversized);
     }
 
-    let image = image::load_from_memory(&bytes).map_err(|_| AssetError::Decode)?;
+    let image = decode_cover_image(&bytes)?;
     let accent = extract_accent(&image);
     // Caching failure is non-fatal; still deliver decoded artwork to the TUI.
     let _ = cache.store(&cache_path, &bytes);
@@ -217,6 +231,15 @@ where
 
 fn fetch_http(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, AssetError> {
     let mut response = agent.get(url).call().map_err(|_| AssetError::Fetch)?;
+    if let Some(len) = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && len > MAX_COVER_BYTES as u64
+    {
+        return Err(AssetError::Oversized);
+    }
     response
         .body_mut()
         .with_config()
@@ -696,6 +719,203 @@ mod tests {
         let ready = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(ready.uri, "spotify:track:ok");
         assert!(ready.accent.b > ready.accent.r);
+
+        drop(req_tx);
+        assert!(out_rx.recv().is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn decode_cover_image_rejects_oversized_dimensions() {
+        // Crafted tiny-byte PNG header claiming 8192x8192 dimensions must fail without large alloc.
+        let mut bomb = encode_test_png([40, 160, 200]);
+        bomb[16..20].copy_from_slice(&8192_u32.to_be_bytes());
+        bomb[20..24].copy_from_slice(&8192_u32.to_be_bytes());
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in &bomb[12..29] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        bomb[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert_eq!(decode_cover_image(&bomb).unwrap_err(), AssetError::Decode);
+
+        let mut wide_bytes = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(4097, 1, image::Rgb([40, 160, 200])))
+            .write_to(&mut Cursor::new(&mut wide_bytes), ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            decode_cover_image(&wide_bytes).unwrap_err(),
+            AssetError::Decode
+        );
+
+        let mut tall_bytes = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 4097, image::Rgb([40, 160, 200])))
+            .write_to(&mut Cursor::new(&mut tall_bytes), ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            decode_cover_image(&tall_bytes).unwrap_err(),
+            AssetError::Decode
+        );
+
+        let mut ok_bytes = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(4096, 1, image::Rgb([40, 160, 200])))
+            .write_to(&mut Cursor::new(&mut ok_bytes), ImageFormat::Png)
+            .unwrap();
+        assert!(decode_cover_image(&ok_bytes).is_ok());
+    }
+
+    #[test]
+    fn prune_orders_by_seq_before_mtime_and_untouched_by_mtime() {
+        let dir = TempTestDir::new("asset_seq_prune");
+        let valid_png = encode_test_png([60, 170, 140]);
+        let mut cache = CoverCache::new(dir.path().to_path_buf(), 2);
+
+        let url_pre_old = "https://cdn.example/pre_old";
+        let url_pre_new = "https://cdn.example/pre_new";
+        let pre_old_path = cache.path_for(url_pre_old);
+        let pre_new_path = cache.path_for(url_pre_new);
+        fs::write(&pre_old_path, &valid_png).unwrap();
+        fs::write(&pre_new_path, &valid_png).unwrap();
+        let now = SystemTime::now();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&pre_old_path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(120))
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&pre_new_path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+
+        // Storing live_a (seq=1) even with older mtime must evict untouched pre_old (seq=0, older mtime).
+        let url_a = "https://cdn.example/live_a";
+        let path_a = cache.path_for(url_a);
+        cache.store(&path_a, &valid_png).unwrap();
+        assert!(!pre_old_path.exists());
+        assert!(pre_new_path.exists());
+        assert!(path_a.exists());
+
+        // Store live_b (seq=2), then hit live_a (seq=3) and force live_a's mtime older than live_b's.
+        let url_b = "https://cdn.example/live_b";
+        let path_b = cache.path_for(url_b);
+        cache.store(&path_b, &valid_png).unwrap();
+        assert!(!pre_new_path.exists());
+        assert!(cache.load_valid(&path_a).is_some());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path_a)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(3600))
+            .unwrap();
+
+        // Storing live_c (seq=4) must evict live_b (seq=2), keeping live_a (seq=3) despite older mtime.
+        let url_c = "https://cdn.example/live_c";
+        let path_c = cache.path_for(url_c);
+        cache.store(&path_c, &valid_png).unwrap();
+        assert!(!path_b.exists(), "older seq entry must be evicted first");
+        assert!(
+            path_a.exists(),
+            "higher seq entry must survive despite older mtime"
+        );
+        assert!(path_c.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_valid_ignores_symlinks_without_touching_target() {
+        let dir = TempTestDir::new("asset_symlink");
+        let target = dir.path().join("outside.png");
+        let valid_png = encode_test_png([70, 150, 210]);
+        fs::write(&target, &valid_png).unwrap();
+
+        let mut cache = CoverCache::new(dir.path().to_path_buf(), 64);
+        let link_path = cache.path_for("https://cdn.example/symlinked");
+        std::os::unix::fs::symlink(&target, &link_path).unwrap();
+
+        assert!(cache.load_valid(&link_path).is_none());
+        assert!(target.exists());
+        assert!(link_path.symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn public_worker_follows_redirect_and_rejects_oversized_content_length() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = TempTestDir::new("asset_http_redirect_limit");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_png = encode_test_png([35, 190, 140]);
+        let (handled_tx, handled_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                if req_text.starts_with("GET /redirect ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /final.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if req_text.starts_with("GET /too-big ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 20971520\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        valid_png.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&valid_png);
+                }
+                let _ = handled_tx.send(());
+            }
+        });
+
+        let (out_tx, out_rx) = mpsc::channel();
+        let req_tx = spawn_asset_worker(dir.path().to_path_buf(), out_tx);
+
+        // 1. 302 redirect -> /final.png succeeds.
+        req_tx
+            .send(AssetRequest {
+                uri: "spotify:track:redir".into(),
+                cover_url: format!("http://{addr}/redirect"),
+            })
+            .unwrap();
+        handled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let redir_ready = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(redir_ready.uri, "spotify:track:redir");
+
+        // 2. Declared Content-Length > 10 MiB is rejected directly as AssetError::Oversized before reading body.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(FETCH_TIMEOUT))
+            .build()
+            .into();
+        assert_eq!(
+            fetch_http(&agent, &format!("http://{addr}/too-big")).unwrap_err(),
+            AssetError::Oversized
+        );
+        handled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // 3. Subsequent valid request still succeeds.
+        req_tx
+            .send(AssetRequest {
+                uri: "spotify:track:after".into(),
+                cover_url: format!("http://{addr}/after.png"),
+            })
+            .unwrap();
+        handled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let after_ready = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(after_ready.uri, "spotify:track:after");
 
         drop(req_tx);
         assert!(out_rx.recv().is_err());

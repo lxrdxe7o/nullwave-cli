@@ -482,6 +482,14 @@ fn spawn_and_wait_daemon_with_timeout(
 
 /// Terminates a managed `soloist` daemon recorded in `paths.pid_file` and cleans up the PID file.
 pub fn stop_managed_daemon(paths: &AppPaths) -> Result<bool, DaemonError> {
+    stop_managed_daemon_with(paths, is_pid_running, terminate_pid)
+}
+
+fn stop_managed_daemon_with(
+    paths: &AppPaths,
+    is_running: impl Fn(u32) -> bool,
+    terminate: impl Fn(u32) -> bool,
+) -> Result<bool, DaemonError> {
     let raw = match fs::read_to_string(&paths.pid_file) {
         Ok(content) => content,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -489,7 +497,20 @@ pub fn stop_managed_daemon(paths: &AppPaths) -> Result<bool, DaemonError> {
     };
 
     let pid = raw.trim().parse::<u32>().ok().filter(|&p| p > 0);
-    let signaled = pid.is_some_and(terminate_pid);
+    let signaled = match pid {
+        Some(pid) if is_running(pid) => {
+            if terminate(pid) {
+                true
+            } else if is_running(pid) {
+                return Err(DaemonError::Io(io::Error::other(format!(
+                    "failed to terminate managed soloist process {pid}"
+                ))));
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
 
     match fs::remove_file(&paths.pid_file) {
         Ok(()) => {}
@@ -500,7 +521,7 @@ pub fn stop_managed_daemon(paths: &AppPaths) -> Result<bool, DaemonError> {
 }
 
 #[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
+fn is_pid_running(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdin(Stdio::null())
@@ -511,7 +532,7 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
+fn is_pid_running(pid: u32) -> bool {
     use std::os::windows::process::CommandExt;
     let Ok(output) = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
@@ -527,7 +548,7 @@ fn is_pid_alive(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn terminate_pid(pid: u32) -> bool {
-    if !is_pid_alive(pid) {
+    if !is_pid_running(pid) {
         return false;
     }
     Command::new("kill")
@@ -539,17 +560,56 @@ fn terminate_pid(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[cfg(any(windows, test))]
+fn taskkill_args(pid: u32, force: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(4);
+    if force {
+        args.push("/F".to_owned());
+    }
+    args.push("/PID".to_owned());
+    args.push(pid.to_string());
+    args.push("/T".to_owned());
+    args
+}
+
+#[cfg(any(windows, test))]
+fn terminate_with_fallback(
+    pid: u32,
+    is_running: impl Fn(u32) -> bool,
+    try_graceful: impl Fn(u32) -> bool,
+    try_force: impl Fn(u32) -> bool,
+) -> bool {
+    if try_graceful(pid) {
+        return true;
+    }
+    // Windowless console children (CREATE_NO_WINDOW) reject WM_CLOSE; escalate to /F if still alive.
+    if !is_running(pid) {
+        return false;
+    }
+    try_force(pid)
+}
+
 #[cfg(windows)]
-fn terminate_pid(pid: u32) -> bool {
+fn run_taskkill(pid: u32, force: bool) -> bool {
     use std::os::windows::process::CommandExt;
     Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T"])
+        .args(taskkill_args(pid, force))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> bool {
+    terminate_with_fallback(
+        pid,
+        is_pid_running,
+        |p| run_taskkill(p, false),
+        |p| run_taskkill(p, true),
+    )
 }
 
 /// Queries live reachability, managed PID liveness, and local binary expiry without spawning.
@@ -565,7 +625,7 @@ pub fn daemon_status(cfg: &Config, paths: &AppPaths) -> DaemonStatus {
     let managed_pid = fs::read_to_string(&paths.pid_file)
         .ok()
         .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .filter(|&pid| pid > 0 && is_pid_alive(pid));
+        .filter(|&pid| pid > 0 && is_pid_running(pid));
     let expiry = probe_local_binary_expiry(cfg);
 
     DaemonStatus {
@@ -866,10 +926,7 @@ mod tests {
         assert!(!err.to_string().contains("secret-token-xyz"));
 
         // 4. Live managed child process -> daemon_status sees PID, stop_managed_daemon terminates & removes PID file.
-        let mut sleeper = Command::new("sh")
-            .args(["-c", "trap 'exit 0' TERM; while true; do sleep 1; done"])
-            .spawn()
-            .unwrap();
+        let mut sleeper = Command::new("sleep").arg("10").spawn().unwrap();
         fs::create_dir_all(paths.pid_file.parent().unwrap()).unwrap();
         fs::write(&paths.pid_file, format!("{}\n", sleeper.id())).unwrap();
 
@@ -886,7 +943,7 @@ mod tests {
         let slow_bin = dir.path().join("soloist_slow");
         fs::write(
             &slow_bin,
-            "#!/bin/sh\necho 'soloist 1.3.7 (20990101)'\nsleep 10\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'soloist 1.3.7 (20990101)'; exit 0; fi\nexec sleep 10\n",
         )
         .unwrap();
         fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -906,5 +963,124 @@ mod tests {
         assert!(!paths.pid_file.exists());
         let log_mode = fs::metadata(&paths.log_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(log_mode, 0o600);
+
+        // 6. Dead/stale PID file -> daemon_status reports not running, stop_managed_daemon cleans up and returns false.
+        let mut exited = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead_pid = exited.id();
+        let _ = exited.wait();
+        fs::create_dir_all(paths.pid_file.parent().unwrap()).unwrap();
+        fs::write(&paths.pid_file, format!("{dead_pid}\n")).unwrap();
+        let stale_status = daemon_status(&cfg, &paths);
+        assert!(!stale_status.running);
+        assert_eq!(stale_status.managed_pid, None);
+        assert!(!stop_managed_daemon(&paths).unwrap());
+        assert!(!paths.pid_file.exists());
+    }
+
+    #[test]
+    fn stop_managed_daemon_handles_stale_pid_live_pid_and_termination_failure() {
+        use std::cell::Cell;
+
+        let dir = TempTestDir::new("stop_daemon_matrix");
+        let paths = test_paths(dir.path());
+        fs::create_dir_all(paths.pid_file.parent().unwrap()).unwrap();
+
+        // Missing PID file -> Ok(false).
+        assert!(!stop_managed_daemon(&paths).unwrap());
+
+        // Invalid / zero PID file -> cleaned up, Ok(false).
+        fs::write(&paths.pid_file, "0\n").unwrap();
+        assert!(!stop_managed_daemon(&paths).unwrap());
+        assert!(!paths.pid_file.exists());
+
+        // Stale PID -> terminate is not called, PID file removed, Ok(false).
+        fs::write(&paths.pid_file, "4242\n").unwrap();
+        let term_called = Cell::new(false);
+        let stopped = stop_managed_daemon_with(
+            &paths,
+            |_| false,
+            |_| {
+                term_called.set(true);
+                true
+            },
+        )
+        .unwrap();
+        assert!(!stopped);
+        assert!(!term_called.get());
+        assert!(!paths.pid_file.exists());
+
+        // Live PID where termination succeeds -> PID file removed, Ok(true).
+        fs::write(&paths.pid_file, "5252\n").unwrap();
+        let stopped = stop_managed_daemon_with(&paths, |p| p == 5252, |p| p == 5252).unwrap();
+        assert!(stopped);
+        assert!(!paths.pid_file.exists());
+
+        // Live PID where termination fails while process remains alive -> Err and PID file kept!
+        fs::write(&paths.pid_file, "6262\n").unwrap();
+        let err = stop_managed_daemon_with(&paths, |p| p == 6262, |_| false).unwrap_err();
+        assert!(matches!(err, DaemonError::Io(_)));
+        assert!(paths.pid_file.exists());
+
+        // Race: live at first check, died concurrently before terminate failed -> cleaned up, Ok(false).
+        let checks = Cell::new(0);
+        let stopped = stop_managed_daemon_with(
+            &paths,
+            |_| {
+                let n = checks.get();
+                checks.set(n + 1);
+                n == 0
+            },
+            |_| false,
+        )
+        .unwrap();
+        assert!(!stopped);
+        assert!(!paths.pid_file.exists());
+    }
+
+    #[test]
+    fn windows_taskkill_fallback_args_and_behavior() {
+        use std::cell::Cell;
+
+        assert_eq!(taskkill_args(42, false), vec!["/PID", "42", "/T"]);
+        assert_eq!(taskkill_args(42, true), vec!["/F", "/PID", "42", "/T"]);
+
+        // Graceful succeeds -> force is not invoked.
+        let force_called = Cell::new(false);
+        assert!(terminate_with_fallback(
+            42,
+            |_| true,
+            |_| true,
+            |_| {
+                force_called.set(true);
+                true
+            }
+        ));
+        assert!(!force_called.get());
+
+        // Graceful fails on CREATE_NO_WINDOW while process is running -> falls back to /F.
+        let force_called = Cell::new(false);
+        assert!(terminate_with_fallback(
+            42,
+            |_| true,
+            |_| false,
+            |_| {
+                force_called.set(true);
+                true
+            }
+        ));
+        assert!(force_called.get());
+
+        // Graceful fails and process already exited -> force is skipped, returns false.
+        let force_called = Cell::new(false);
+        assert!(!terminate_with_fallback(
+            42,
+            |_| false,
+            |_| false,
+            |_| {
+                force_called.set(true);
+                true
+            }
+        ));
+        assert!(!force_called.get());
     }
 }

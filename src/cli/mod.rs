@@ -20,7 +20,6 @@ use crate::soloist::{
 
 const ONE_SHOT_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const INITIAL_STATE_TIMEOUT: Duration = Duration::from_millis(300);
-const UNPAIRED_GRACE_TIMEOUT: Duration = Duration::from_millis(25);
 const WATCH_STOP_POLL_SLICE: Duration = Duration::from_millis(25);
 
 /// Root CLI arguments and optional subcommand for `nullwave`.
@@ -706,11 +705,6 @@ fn read_initial_snapshot(
             Some(SoloistEvent::AuthState { logged_in }) => {
                 saw_logged_in = Some(logged_in);
                 if !logged_in {
-                    if let Ok(Some(SoloistEvent::PlaybackState(st))) =
-                        client.recv_timeout(UNPAIRED_GRACE_TIMEOUT)
-                    {
-                        return Ok(InitialSnapshot::Playback(Box::new(st)));
-                    }
                     return Ok(InitialSnapshot::Unpaired);
                 }
             }
@@ -768,15 +762,6 @@ fn fetch_queue_snapshot(
             Some(SoloistEvent::AuthState { logged_in }) => {
                 saw_logged_in = Some(logged_in);
                 if !logged_in {
-                    if let Ok(Some(SoloistEvent::QueueChanged { previous, upcoming })) =
-                        client.recv_timeout(UNPAIRED_GRACE_TIMEOUT)
-                    {
-                        return Ok(QueueSnapshot::Ready {
-                            previous,
-                            upcoming,
-                            current: playback,
-                        });
-                    }
                     return Ok(QueueSnapshot::Unpaired);
                 }
             }
@@ -1536,10 +1521,16 @@ pub fn run_watch_with(
                             }
                         }
                         SoloistEvent::PlaybackState(st) => {
-                            *unpaired = false;
-                            *playback = Some(Box::new(st));
+                            if !*unpaired || st.is_active || st.item.is_some() {
+                                *unpaired = false;
+                                *playback = Some(Box::new(st));
+                            }
                         }
-                        other => apply_event_to_state(playback, other, now_ms),
+                        other => {
+                            if !*unpaired {
+                                apply_event_to_state(playback, other, now_ms);
+                            }
+                        }
                     }
                 }
                 if !emit_if_changed(&conn, &mut last_line, out, now_ms) {
@@ -1702,12 +1693,15 @@ fn run_crate_add(
             let entry_name = match name {
                 Some(n) => n.trim().to_owned(),
                 None if has_canonical_uri(&canonical) => String::new(),
-                None => state
-                    .item
-                    .as_ref()
-                    .and_then(|item| item.album_name())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| parsed.placeholder_name()),
+                None => match parsed.kind {
+                    EntityKind::Album | EntityKind::Show => state
+                        .item
+                        .as_ref()
+                        .and_then(|item| item.album_name())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| parsed.placeholder_name()),
+                    _ => parsed.placeholder_name(),
+                },
             };
             let subtitle = if parsed.kind == EntityKind::Album {
                 state

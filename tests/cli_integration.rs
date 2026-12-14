@@ -908,3 +908,216 @@ fn play_toggle_seek_vol_shuffle_repeat_and_daemon_activate_send_expected_ws_comm
 
     server.shutdown();
 }
+
+#[test]
+fn crate_add_context_playlist_uses_placeholder_not_album_name() {
+    let dir = TempDir::new("crate_playlist_ctx");
+    let paths = test_paths(&dir);
+    let cfg = test_cfg(&dir);
+    let mut input = Cursor::new(Vec::new());
+
+    let server = MockSoloistServer::start(vec![
+        r#"{"type":"auth_state","logged_in":true}"#.to_owned(),
+        serde_json::json!({
+            "type": "playback_state",
+            "status": "playing",
+            "is_active": true,
+            "context": { "uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M", "type": "playlist" },
+            "item": {
+                "uri": "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9",
+                "entity_type": "track",
+                "decorations": {
+                    "identity": {
+                        "name": "Midnight City",
+                        "artists": [{ "name": "M83", "uri": "spotify:artist:1" }]
+                    },
+                    "parent": {
+                        "entity": {
+                            "uri": "spotify:album:parent",
+                            "entity_type": "album",
+                            "decorations": { "identity": { "name": "Hurry Up, We're Dreaming" } }
+                        }
+                    },
+                    "playback": { "duration_ms": 180_000 }
+                }
+            }
+        })
+        .to_string(),
+    ]);
+
+    let code = run_cli_with_io(
+        Command::Crate {
+            action: CrateAction::Add {
+                target: None,
+                context: true,
+                name: None,
+                tags: vec!["mix".to_owned()],
+            },
+        },
+        &cfg,
+        &paths,
+        Some(server.addr()),
+        &mut input,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    assert_eq!(code, 0);
+
+    let store = CratesStore::load(&paths.crates_file).unwrap();
+    assert_eq!(store.entries().len(), 1);
+    assert_eq!(store.entries()[0].kind, EntityKind::Playlist);
+    assert_eq!(
+        store.entries()[0].uri,
+        "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"
+    );
+    assert_eq!(store.entries()[0].name, "playlist:37i9dQZF");
+    assert_eq!(store.entries()[0].subtitle, "");
+    assert_eq!(store.entries()[0].tags, vec!["mix"]);
+
+    // Re-adding with --name updates title, and subsequent --context without --name preserves it.
+    assert_eq!(
+        run_cli_with_io(
+            Command::Crate {
+                action: CrateAction::Add {
+                    target: None,
+                    context: true,
+                    name: Some("Focus Mix".to_owned()),
+                    tags: vec![],
+                },
+            },
+            &cfg,
+            &paths,
+            Some(server.addr()),
+            &mut input,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        0
+    );
+    assert_eq!(
+        run_cli_with_io(
+            Command::Crate {
+                action: CrateAction::Add {
+                    target: None,
+                    context: true,
+                    name: None,
+                    tags: vec!["deep".to_owned()],
+                },
+            },
+            &cfg,
+            &paths,
+            Some(server.addr()),
+            &mut input,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        0
+    );
+    let store = CratesStore::load(&paths.crates_file).unwrap();
+    assert_eq!(store.entries()[0].name, "Focus Mix");
+    assert_eq!(store.entries()[0].tags, vec!["mix", "deep"]);
+
+    server.shutdown();
+}
+
+#[test]
+fn unpaired_auth_state_with_trailing_idle_events_returns_2_promptly_and_stays_unpaired_in_watch() {
+    let dir = TempDir::new("unpaired_trailing_idle");
+    let paths = test_paths(&dir);
+    let cfg = test_cfg(&dir);
+    let mut input = Cursor::new(Vec::new());
+
+    let server = MockSoloistServer::start(vec![
+        r#"{"type":"auth_state","logged_in":false}"#.to_owned(),
+        r#"{"type":"playback_state","status":"idle","is_active":false,"item":null}"#.to_owned(),
+        r#"{"type":"queue_changed","previous":[],"upcoming":[]}"#.to_owned(),
+    ]);
+
+    let start_now = Instant::now();
+    let mut now_out = Vec::new();
+    let now_code = run_cli_with_io(
+        Command::Now {
+            json: false,
+            format: None,
+        },
+        &cfg,
+        &paths,
+        Some(server.addr()),
+        &mut input,
+        &mut now_out,
+        &mut Vec::new(),
+    );
+    assert_eq!(now_code, 2);
+    assert!(
+        start_now.elapsed() < Duration::from_millis(15),
+        "expected prompt unpaired exit <15ms, took {:?}",
+        start_now.elapsed()
+    );
+    assert!(
+        String::from_utf8_lossy(&now_out)
+            .to_lowercase()
+            .contains("unpaired")
+    );
+
+    let start_q = Instant::now();
+    let q_code = run_cli_with_io(
+        Command::Queue {
+            target: None,
+            limit: 10,
+            json: false,
+        },
+        &cfg,
+        &paths,
+        Some(server.addr()),
+        &mut input,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    assert_eq!(q_code, 2);
+    assert!(
+        start_q.elapsed() < Duration::from_millis(15),
+        "expected prompt unpaired queue exit <15ms, took {:?}",
+        start_q.elapsed()
+    );
+
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let addr = server.addr();
+    let watch_thread = thread::spawn(move || {
+        let mut writer = LineChannelWriter::new(tx);
+        run_watch_with(
+            EndpointSource::Explicit(addr),
+            false,
+            None,
+            &mut writer,
+            Some(&stop_w),
+        )
+    });
+
+    let line = recv_line_matching(&rx, Duration::from_secs(2), |l| l.contains("unpaired"));
+    assert_eq!(line, "unpaired");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "watch must stay unpaired instead of flipping to idle on trailing idle playback_state"
+    );
+
+    server.push_event(r#"{"type":"auth_state","logged_in":true}"#);
+    server.push_event(&playback_state_json(
+        "playing",
+        true,
+        "Recovered Track",
+        "Recovered Artist",
+        "Recovered Album",
+        "spotify:track:rec",
+        None,
+    ));
+    let recovered = recv_line_matching(&rx, Duration::from_secs(2), |l| {
+        l.contains("Recovered Track")
+    });
+    assert!(recovered.contains("Recovered Artist"));
+
+    stop.store(true, Ordering::Release);
+    assert_eq!(watch_thread.join().unwrap(), 0);
+    server.shutdown();
+}

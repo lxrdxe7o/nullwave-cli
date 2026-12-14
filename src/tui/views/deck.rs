@@ -7,11 +7,11 @@ use crate::tui::state::{AppState, SessionState};
 use crate::tui::theme::ThemeTokens;
 use crate::tui::views::{
     horizontal_inset, render_panel_tabs, render_section_divider, render_split_bar,
-    split_stage_columns, track_meta_lines,
+    shuffle_repeat_spans, split_stage_columns, track_meta_lines,
 };
 use crate::tui::widgets::{
     art, format_ms, playback_ratio, render_footer_line, render_hairline_v, render_line,
-    render_panel_list, repeat_label, scrubber, truncate_display, volume_meter,
+    render_panel_list, scrubber, truncate_display, volume_meter,
 };
 
 pub(super) fn render(
@@ -112,30 +112,11 @@ fn render_hardware_header(frame: &mut Frame, area: Rect, state: &AppState, token
         ));
     }
 
-    let shuf_style = if state.options.shuffle {
-        Style::default().fg(tokens.accent)
-    } else {
-        Style::default().fg(tokens.fg_muted)
-    };
-    let rpt_style = if state.options.repeat != crate::soloist::RepeatMode::Off {
-        Style::default().fg(tokens.accent)
-    } else {
-        Style::default().fg(tokens.fg_muted)
-    };
+    let [shuf, sp, rpt] = shuffle_repeat_spans(&state.options, tokens);
     let right = vec![
-        Span::styled(
-            if state.options.shuffle {
-                "SHUF"
-            } else {
-                "shuf"
-            },
-            shuf_style,
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("RPT:{}", repeat_label(state.options.repeat)),
-            rpt_style,
-        ),
+        shuf,
+        sp,
+        rpt,
         Span::raw("  "),
         Span::styled(
             format!(

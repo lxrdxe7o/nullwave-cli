@@ -12,7 +12,8 @@ use crate::config::ViewMode;
 use crate::tui::state::{ActivePanel, AppState, ModalState, SessionState};
 use crate::tui::theme::ThemeTokens;
 use crate::tui::widgets::{
-    display_width, item_title, overlay, render_hairline_h, render_line, truncate_display,
+    display_width, item_title, overlay, render_hairline_h, render_line, repeat_label,
+    truncate_display,
 };
 
 const AUTO_STRIP_MIN_WIDTH: u16 = 56;
@@ -132,23 +133,25 @@ fn render_unpaired_card(frame: &mut Frame, area: Rect, device_name: &str, tokens
 }
 
 fn render_centered_card(frame: &mut Frame, area: Rect, lines: &[(&str, Style)]) {
-    let w = area.width.saturating_sub(4).max(1) as usize;
-    let start_y = area
+    let inset = horizontal_inset(area, 2);
+    if inset.width == 0 || inset.height == 0 {
+        return;
+    }
+    let w = inset.width as usize;
+    let start_y = inset
         .y
-        .saturating_add(area.height.saturating_sub(lines.len() as u16) / 2);
-    let x = area.x.saturating_add(2).min(area.right().saturating_sub(1));
-    let avail_w = area.right().saturating_sub(x);
+        .saturating_add(inset.height.saturating_sub(lines.len() as u16) / 2);
 
     for (idx, &(text, style)) in lines.iter().enumerate() {
         let y = start_y.saturating_add(idx as u16);
-        if y >= area.bottom() {
+        if y >= inset.bottom() {
             break;
         }
         render_line(
             frame,
-            x,
+            inset.x,
             y,
-            avail_w,
+            inset.width,
             Line::styled(truncate_display(text, w), style).centered(),
         );
     }
@@ -199,7 +202,7 @@ pub(super) fn render_panel_tabs(
     for (idx, (panel, label)) in panels.into_iter().zip(labels).enumerate() {
         if idx > 0 {
             let sep = "  ";
-            if used + 2 > max_cols {
+            if used + 2 >= max_cols {
                 break;
             }
             spans.push(Span::raw(sep));
@@ -209,6 +212,7 @@ pub(super) fn render_panel_tabs(
         if rem == 0 {
             break;
         }
+        let orig_w = display_width(label);
         let text = truncate_display(label, rem);
         used += display_width(&text);
         let style = if panel == active {
@@ -219,6 +223,9 @@ pub(super) fn render_panel_tabs(
             Style::default().fg(tokens.fg_muted)
         };
         spans.push(Span::styled(text, style));
+        if orig_w > rem {
+            break;
+        }
     }
 
     render_line(frame, area.x, area.y, area.width, Line::from(spans));
@@ -252,9 +259,13 @@ pub(super) fn render_split_bar(
         if rem == 0 {
             break;
         }
+        let orig_w = display_width(span.content.as_ref());
         let fitted = truncate_display(span.content.as_ref(), rem);
         used_left += display_width(&fitted);
         spans.push(Span::styled(fitted, span.style));
+        if orig_w > rem {
+            break;
+        }
     }
 
     if show_right {
@@ -317,6 +328,37 @@ pub(super) fn render_section_divider(
     tokens: &ThemeTokens,
 ) {
     render_hairline_h(frame, Rect::new(x, y, width, 1), tokens);
+}
+
+pub(super) fn shuffle_repeat_spans(
+    options: &crate::soloist::PlaybackOptions,
+    tokens: &ThemeTokens,
+) -> [Span<'static>; 3] {
+    let shuf_style = if options.shuffle {
+        Style::default().fg(tokens.accent)
+    } else {
+        Style::default().fg(tokens.fg_muted)
+    };
+    let rpt_style = if options.repeat != crate::soloist::RepeatMode::Off {
+        Style::default().fg(tokens.accent)
+    } else {
+        Style::default().fg(tokens.fg_muted)
+    };
+    [
+        Span::styled(if options.shuffle { "SHUF" } else { "shuf" }, shuf_style),
+        Span::raw(" "),
+        Span::styled(format!("RPT:{}", repeat_label(options.repeat)), rpt_style),
+    ]
+}
+
+pub(super) fn next_up_line(entry: &crate::soloist::QueueEntry) -> String {
+    let title = item_title(&entry.item);
+    let artist = entry.item.artists_display();
+    if artist.is_empty() {
+        format!("next · {title}")
+    } else {
+        format!("next · {title} — {artist}")
+    }
 }
 
 #[cfg(test)]
@@ -837,10 +879,21 @@ mod tests {
             st.modal = modal;
             let mut normal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             normal.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+            let txt = buffer_text(&normal);
             assert!(
-                buffer_text(&normal).contains(expected),
-                "expected `{expected}` in modal render"
+                txt.contains(expected),
+                "expected `{expected}` in modal render:\n{txt}"
             );
+            if matches!(st.modal, ModalState::QuitConfirm) {
+                assert!(
+                    txt.contains("nullwave started Soloist for \"nullwave\". Stop daemon on exit?"),
+                    "expected full QuitConfirm question unclipped:\n{txt}"
+                );
+                assert!(
+                    txt.contains("[y] Stop & quit  ·  [q] Keep playing & quit  ·  [n/Esc] Cancel"),
+                    "expected full QuitConfirm actions including `[n/Esc] Cancel` unclipped:\n{txt}"
+                );
+            }
 
             for (w, h) in [(20, 6), (8, 2), (2, 1)] {
                 let mut tiny = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -914,6 +967,408 @@ mod tests {
         assert_eq!(
             t_opaque.backend().buffer()[(0, 0)].bg,
             Color::Rgb(14, 16, 20)
+        );
+    }
+
+    #[test]
+    fn long_input_tail_scrolls_in_paste_quick_palette_and_bookmark_tags() {
+        let now = Instant::now();
+        let mut st = AppState::new(&Config::default(), CratesStore::default(), now);
+        st.session = SessionState::Active;
+
+        // Long Spotify URL in Paste modal shows `> …<tail>▏`.
+        st.modal = ModalState::Paste {
+            input: "https://open.spotify.com/track/4ziqqoW1o3P5EhNqK6CPb1?si=superlongtrackingquerytail"
+                .into(),
+            error: None,
+        };
+        let mut t_paste = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t_paste
+            .draw(|f| render_app(f, &mut st, now, false))
+            .unwrap();
+        let paste_txt = buffer_text(&t_paste);
+        assert!(
+            paste_txt.contains("> …") && paste_txt.contains("trackingquerytail▏"),
+            "expected tail-scrolled Paste input:\n{paste_txt}"
+        );
+        assert!(!paste_txt.contains("https://open.spotify.com"));
+
+        // Long CJK/emoji query in QuickPalette shows `> …<tail>▏` without splitting graphemes.
+        st.modal = ModalState::QuickPalette {
+            query: "spotify:track:1111111111111111111111?note=東京フラッシュ_tail_check_end_🌙"
+                .into(),
+            selected: 0,
+        };
+        let mut t_pal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t_pal.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+        let pal_txt = buffer_text(&t_pal);
+        assert!(
+            pal_txt.contains("> …") && pal_txt.contains("tail_check_end_🌙▏"),
+            "expected tail-scrolled QuickPalette query:\n{pal_txt}"
+        );
+
+        // Long tags input in Bookmark modal shows `Tags: …<tail>▏`.
+        st.current_item = Some(make_entry(
+            "spotify:track:1111111111111111111111",
+            "Song",
+            "Artist",
+            120_000,
+        ));
+        st.modal = ModalState::Bookmark {
+            kind_context: false,
+            tags_input: "ambient, electronic, midnight, synthwave, late-night, focus-session-tail"
+                .into(),
+        };
+        let mut t_bm = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t_bm.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+        let bm_txt = buffer_text(&t_bm);
+        assert!(
+            bm_txt.contains("Tags: …") && bm_txt.contains("focus-session-tail▏"),
+            "expected tail-scrolled Bookmark tags:\n{bm_txt}"
+        );
+    }
+
+    #[test]
+    fn scrolling_80_item_lists_and_quick_palette_keeps_selected_row_visible() {
+        let now = Instant::now();
+        let mut crates = CratesStore::default();
+        for i in 0..80 {
+            crates.add(CrateEntry {
+                name: format!("Crate Item {i:02}"),
+                subtitle: "Artist".into(),
+                kind: EntityKind::Album,
+                uri: format!("spotify:album:{i:022}"),
+                tags: Vec::new(),
+                added_at: "2026-12-14".into(),
+            });
+        }
+        let mut st = AppState::new(&Config::default(), crates, now);
+        st.session = SessionState::Active;
+        st.upcoming = (0..80)
+            .map(|i| QueueEntry {
+                uid: format!("q{i}"),
+                source: QueueSource::Queue,
+                item: make_entry(
+                    &format!("spotify:track:{i:022}"),
+                    &format!("Queue Track {i:02}"),
+                    "Artist",
+                    180_000,
+                ),
+            })
+            .collect();
+
+        // 80-item Queue scrolling in Signal when selected_index >= visible.
+        st.view = ViewMode::Signal;
+        st.panel = ActivePanel::Queue;
+        st.selected_index = 65;
+        let mut t_q = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        t_q.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+        let q_txt = buffer_text(&t_q);
+        assert!(
+            q_txt.contains("› · Queue Track 65") || q_txt.contains("› ▸ Queue Track 65"),
+            "expected selected Queue row 65 in Signal buffer:\n{q_txt}"
+        );
+
+        // 80-item Crates scrolling in Deck when selected_index >= visible.
+        st.view = ViewMode::Deck;
+        st.panel = ActivePanel::Crates;
+        st.selected_index = 72;
+        let mut t_c = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        t_c.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+        let c_txt = buffer_text(&t_c);
+        assert!(
+            c_txt.contains("›73 ◆ Crate Item 72"),
+            "expected selected Crate row 72 in Deck buffer:\n{c_txt}"
+        );
+
+        // 80+ item QuickPalette scrolling when selected >= list_h.
+        st.modal = ModalState::QuickPalette {
+            query: String::new(),
+            selected: 68,
+        };
+        let mut t_pal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        t_pal.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+        let pal_txt = buffer_text(&t_pal);
+        assert!(
+            pal_txt.contains("▸ [crate] Crate Item 68"),
+            "expected selected QuickPalette row 68 in buffer:\n{pal_txt}"
+        );
+    }
+
+    #[test]
+    fn modal_overlay_preserves_reset_bg_when_transparent_and_fills_tiny_opaque_modals() {
+        let now = Instant::now();
+        let mut st = AppState::new(&Config::default(), CratesStore::default(), now);
+        st.session = SessionState::Active;
+        st.theme_mode = ThemeMode::Adaptive;
+        st.transparent = true;
+
+        for modal in [
+            ModalState::QuickPalette {
+                query: "lat".into(),
+                selected: 0,
+            },
+            ModalState::Bookmark {
+                kind_context: false,
+                tags_input: "focus".into(),
+            },
+            ModalState::Paste {
+                input: "bad".into(),
+                error: Some("err".into()),
+            },
+            ModalState::Help,
+            ModalState::QuitConfirm,
+        ] {
+            st.modal = modal;
+            let mut t_trans = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            t_trans
+                .draw(|f| render_app(f, &mut st, now, false))
+                .unwrap();
+            let buf = t_trans.backend().buffer();
+            for y in 0..24 {
+                for x in 0..80 {
+                    assert_eq!(
+                        buf[(x, y)].bg,
+                        Color::Reset,
+                        "expected Color::Reset inside transparent modal {:?} at ({x}, {y})",
+                        st.modal
+                    );
+                }
+            }
+        }
+
+        // Pre-painted underlying cells inside Clear + Block reset to Color::Reset when transparent.
+        st.modal = ModalState::Help;
+        let trans_tokens = ThemeTokens::resolve(ThemeMode::Adaptive, Rgb::default(), true);
+        let mut t_clear = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t_clear
+            .draw(|f| {
+                f.buffer_mut()
+                    .set_style(Rect::new(8, 3, 64, 17), Style::default().bg(Color::Red));
+                overlay::render_modal(f, f.area(), &st, &trans_tokens);
+            })
+            .unwrap();
+        let clear_buf = t_clear.backend().buffer();
+        assert_eq!(clear_buf[(8, 3)].symbol(), "┌");
+        for y in 3..20 {
+            for x in 8..72 {
+                assert_eq!(
+                    clear_buf[(x, y)].bg,
+                    Color::Reset,
+                    "expected Clear + Block to preserve Color::Reset at ({x}, {y})"
+                );
+            }
+        }
+
+        // Tiny opaque modal at (8, 2) must fill all rows/cols of modal_rect with tokens.bg.
+        st.transparent = false;
+        st.modal = ModalState::Help;
+        let mut t_tiny = Terminal::new(TestBackend::new(8, 2)).unwrap();
+        t_tiny.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+        let tiny_buf = t_tiny.backend().buffer();
+        for y in 0..2 {
+            for x in 0..8 {
+                assert_eq!(
+                    tiny_buf[(x, y)].bg,
+                    Color::Rgb(14, 16, 20),
+                    "expected opaque bg on tiny modal cell ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bookmark_modal_renders_show_context_and_none_for_invalid_or_empty_uris() {
+        let now = Instant::now();
+        let mut st = AppState::new(&Config::default(), CratesStore::default(), now);
+        st.session = SessionState::Active;
+
+        let mut ep = make_entry(
+            "spotify:episode:512ojhOuo1ktJprKbVcKyQ",
+            "Episode 42",
+            "Host",
+            600_000,
+        );
+        ep.entity_type = "episode".into();
+        ep.decorations.parent = Some(Box::new(crate::soloist::EntityRef {
+            entity: EntityEnvelope {
+                decorations: Decorations {
+                    identity: IdentityDecorations {
+                        name: "The Deep Dive Show".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }));
+        st.current_item = Some(ep);
+        st.context = Some(PlaybackContext {
+            uri: "spotify:show:4rOoJ6Egrf8K2IrywzwOMk".into(),
+            kind: "show".into(),
+        });
+        st.modal = ModalState::Bookmark {
+            kind_context: true,
+            tags_input: String::new(),
+        };
+
+        let mut t_show = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t_show.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+        let show_txt = buffer_text(&t_show);
+        assert!(
+            show_txt.contains("○ Track: Episode 42"),
+            "expected Track label in Show Bookmark modal:\n{show_txt}"
+        );
+        assert!(
+            show_txt.contains("● Context: show: The Deep Dive Show"),
+            "expected expanded Show context label in Bookmark modal:\n{show_txt}"
+        );
+
+        // Unbookmarkable local URI and empty context URI must both render `none`.
+        st.current_item = Some(make_entry(
+            "spotify:local:Artist:Album:Song:123",
+            "Local File",
+            "Artist",
+            120_000,
+        ));
+        st.context = Some(PlaybackContext {
+            uri: String::new(),
+            kind: "playlist".into(),
+        });
+        st.modal = ModalState::Bookmark {
+            kind_context: false,
+            tags_input: String::new(),
+        };
+
+        let mut t_none = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t_none.draw(|f| render_app(f, &mut st, now, false)).unwrap();
+        let none_txt = buffer_text(&t_none);
+        assert!(
+            none_txt.contains("○ Track: none"),
+            "expected `Track: none` for unbookmarkable URI:\n{none_txt}"
+        );
+        assert!(
+            none_txt.contains("○ Context: none"),
+            "expected `Context: none` for empty context URI:\n{none_txt}"
+        );
+    }
+
+    #[test]
+    fn sleeve_and_strip_show_mute_and_split_helpers_handle_truncation_and_symmetry() {
+        let now = Instant::now();
+        let mut st = AppState::new(&Config::default(), CratesStore::default(), now);
+        st.session = SessionState::Active;
+        st.current_item = Some(make_entry(
+            "spotify:track:1111111111111111111111",
+            "Midnight City",
+            "M83",
+            243_000,
+        ));
+        st.volume = crate::soloist::VolumeState {
+            volume: 65,
+            is_muted: true,
+        };
+
+        // Sleeve shows MUTE instead of 65%.
+        st.view = ViewMode::Sleeve;
+        let mut t_sleeve = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t_sleeve
+            .draw(|f| render_app(f, &mut st, now, false))
+            .unwrap();
+        let sleeve_txt = buffer_text(&t_sleeve);
+        assert!(
+            sleeve_txt.contains("MUTE") && !sleeve_txt.contains("65%"),
+            "expected Sleeve to show MUTE:\n{sleeve_txt}"
+        );
+
+        // Strip shows MUTE at both >= 36 cols and 16..23 cols.
+        st.view = ViewMode::Strip;
+        let mut t_strip_wide = Terminal::new(TestBackend::new(60, 4)).unwrap();
+        t_strip_wide
+            .draw(|f| render_app(f, &mut st, now, false))
+            .unwrap();
+        let strip_wide = buffer_text(&t_strip_wide);
+        assert!(
+            strip_wide.contains("MUTE") && !strip_wide.contains("65%"),
+            "expected wide Strip to show MUTE:\n{strip_wide}"
+        );
+
+        let mut t_strip_narrow = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        t_strip_narrow
+            .draw(|f| render_app(f, &mut st, now, false))
+            .unwrap();
+        let strip_narrow = buffer_text(&t_strip_narrow);
+        assert!(
+            strip_narrow.contains("MUTE") && !strip_narrow.contains("65%"),
+            "expected narrow Strip to show MUTE:\n{strip_narrow}"
+        );
+
+        // render_split_bar stops after first truncated left span (no `……`).
+        let mut t_split = Terminal::new(TestBackend::new(14, 1)).unwrap();
+        t_split
+            .draw(|f| {
+                render_split_bar(
+                    f,
+                    f.area(),
+                    vec![Span::raw("東京フラッシュ"), Span::raw(" · studio")],
+                    vec![Span::raw("SHUF")],
+                )
+            })
+            .unwrap();
+        let split_txt = buffer_text(&t_split);
+        assert!(
+            !split_txt.contains("……"),
+            "render_split_bar emitted double ellipsis: `{split_txt}`"
+        );
+
+        // render_panel_tabs does not write trailing separator spaces when used + 2 == max_cols.
+        let mut t_tabs = Terminal::new(TestBackend::new(13, 1)).unwrap();
+        let tokens = ThemeTokens::resolve(ThemeMode::Mono, Rgb::default(), true);
+        t_tabs
+            .draw(|f| {
+                f.buffer_mut()[(11, 0)].set_symbol("X");
+                f.buffer_mut()[(12, 0)].set_symbol("Y");
+                render_panel_tabs(
+                    f,
+                    f.area(),
+                    ActivePanel::Queue,
+                    ["[1] UP NEXT", "[2] HISTORY", "[3] CRATES"],
+                    &tokens,
+                );
+            })
+            .unwrap();
+        assert_eq!(t_tabs.backend().buffer()[(11, 0)].symbol(), "X");
+        assert_eq!(t_tabs.backend().buffer()[(12, 0)].symbol(), "Y");
+
+        // render_centered_card uses symmetric 2-col horizontal insets.
+        let mut t_card = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        t_card
+            .draw(|f| render_centered_card(f, f.area(), &[("ABCD", Style::default())]))
+            .unwrap();
+        let row1: String = (0..20)
+            .map(|x| t_card.backend().buffer()[(x, 1)].symbol().to_owned())
+            .collect();
+        assert_eq!(row1, "        ABCD        ");
+
+        // Signal speed badge uses display_width (5 cols for `1.50×`), not byte len (6).
+        // At 56x24: inset=54, stage padded h=16 => art_w=22, gap=2 => right_w=30.
+        // Title of 23 cols + 2 spaces + 5-col `1.50×` = 30 cols exact (unclipped).
+        st.view = ViewMode::Signal;
+        st.current_item = Some(make_entry(
+            "spotify:track:1111111111111111111111",
+            "Track Title Width Is 23",
+            "M83",
+            243_000,
+        ));
+        st.position.speed = 1.5;
+        let mut t_sig_spd = Terminal::new(TestBackend::new(56, 24)).unwrap();
+        t_sig_spd
+            .draw(|f| render_app(f, &mut st, now, false))
+            .unwrap();
+        let sig_spd_txt = buffer_text(&t_sig_spd);
+        assert!(
+            sig_spd_txt.contains("Track Title Width Is 23  1.50×"),
+            "expected Signal speed badge width calculation without spurious truncation:\n{sig_spd_txt}"
         );
     }
 }

@@ -299,7 +299,7 @@ fn render_inline_timestamps(
         return area;
     }
 
-    let label_y = area.y + area.height - 1;
+    let label_y = area.bottom().saturating_sub(1);
     let ts_style = Style::default().fg(tokens.fg_muted);
     render_line(
         frame,

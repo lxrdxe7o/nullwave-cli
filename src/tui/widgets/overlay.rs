@@ -1,10 +1,12 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Borders, Clear};
 
-use crate::tui::state::{AppState, ModalState};
+use crate::crates_store::{EntityKind, parse_spotify_uri};
+use crate::tui::state::{AppState, ModalState, normalize_bookmark_target};
 use crate::tui::theme::ThemeTokens;
 use crate::tui::widgets::{
-    display_width, item_title, render_hairline_h, render_line, truncate_display,
+    display_width, item_title, render_hairline_h, render_line, scroll_offset, tail_truncate_input,
+    truncate_display,
 };
 
 /// Renders the active floating modal overlay centered over `area`.
@@ -20,13 +22,17 @@ pub fn render_modal(frame: &mut Frame, area: Rect, state: &AppState, tokens: &Th
         ModalState::Bookmark { .. } => (" b Bookmark to Crates ", 60, 10),
         ModalState::Paste { .. } => (" p Paste Spotify URL or URI ", 64, 9),
         ModalState::Help => (" ? Keybindings ", 64, 17),
-        ModalState::QuitConfirm => (" Q Stop Soloist Daemon? ", 56, 7),
+        ModalState::QuitConfirm => (" Q Stop Soloist Daemon? ", 68, 7),
     };
 
     let modal_rect = centered_rect(area, desired_w, desired_h);
     frame.render_widget(Clear, modal_rect);
 
     if modal_rect.width < 4 || modal_rect.height < 3 {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(tokens.bg).fg(tokens.fg_primary)),
+            modal_rect,
+        );
         render_line(
             frame,
             modal_rect.x,
@@ -112,7 +118,7 @@ fn render_quick_palette(
     tokens: &ThemeTokens,
 ) {
     let w = inner.width as usize;
-    let prompt = truncate_display(&format!("> {query}▏"), w);
+    let prompt = tail_truncate_input("> ", query, "▏", w);
     render_line(
         frame,
         inner.x,
@@ -161,11 +167,7 @@ fn render_quick_palette(
             );
         } else {
             let sel = selected.min(items.len().saturating_sub(1));
-            let offset = if items.len() <= list_h || sel < list_h / 2 {
-                0
-            } else {
-                (sel - list_h / 2).min(items.len() - list_h)
-            };
+            let offset = scroll_offset(items.len(), list_h, sel);
 
             for (row, idx) in (offset..items.len()).take(list_h).enumerate() {
                 let item = &items[idx];
@@ -233,52 +235,43 @@ fn render_bookmark(
     tokens: &ThemeTokens,
 ) {
     let w = inner.width as usize;
-    let has_track = state
-        .current_item
-        .as_ref()
-        .is_some_and(|i| !i.uri.trim().is_empty());
-    let has_context = state
-        .context
-        .as_ref()
-        .is_some_and(|c| !c.uri.trim().is_empty());
-    let effective_context = if !has_context && has_track {
-        false
-    } else if !has_track && has_context {
-        true
-    } else {
-        kind_context
-    };
+    let (has_track, has_context) = state.bookmark_targets();
+    let effective_context = normalize_bookmark_target(has_track, has_context, kind_context);
 
     let track_label = state
         .current_item
         .as_ref()
+        .filter(|i| parse_spotify_uri(&i.uri).is_ok())
         .map_or_else(|| "none".to_owned(), item_title);
-    let ctx_label = state.context.as_ref().map_or_else(
-        || "none".to_owned(),
-        |c| {
-            let kind = if c.kind.is_empty() {
-                "context"
-            } else {
-                &c.kind
-            };
-            if kind.eq_ignore_ascii_case("album")
-                && let Some(alb) = state.current_item.as_ref().and_then(|i| i.album_name())
-            {
-                return format!("{kind}: {alb}");
-            }
-            format!("{kind}: {}", c.uri)
-        },
-    );
+    let ctx_label = state
+        .context
+        .as_ref()
+        .and_then(|c| parse_spotify_uri(&c.uri).ok())
+        .map_or_else(
+            || "none".to_owned(),
+            |parsed| {
+                if matches!(parsed.kind, EntityKind::Album | EntityKind::Show)
+                    && let Some(name) = state.current_item.as_ref().and_then(|i| i.album_name())
+                {
+                    format!("{}: {name}", parsed.kind)
+                } else {
+                    format!("{}: {parsed}", parsed.kind)
+                }
+            },
+        );
 
     let rows: [(String, Style); 5] = [
         (
-            format!(
-                "{} Track: {track_label}",
-                if !effective_context && has_track {
-                    "●"
-                } else {
-                    "○"
-                }
+            truncate_display(
+                &format!(
+                    "{} Track: {track_label}",
+                    if !effective_context && has_track {
+                        "●"
+                    } else {
+                        "○"
+                    }
+                ),
+                w,
             ),
             if !effective_context && has_track {
                 Style::default()
@@ -291,13 +284,16 @@ fn render_bookmark(
             },
         ),
         (
-            format!(
-                "{} Context: {ctx_label}",
-                if effective_context && has_context {
-                    "●"
-                } else {
-                    "○"
-                }
+            truncate_display(
+                &format!(
+                    "{} Context: {ctx_label}",
+                    if effective_context && has_context {
+                        "●"
+                    } else {
+                        "○"
+                    }
+                ),
+                w,
             ),
             if effective_context && has_context {
                 Style::default()
@@ -311,11 +307,11 @@ fn render_bookmark(
         ),
         (String::new(), Style::default()),
         (
-            format!("Tags: {tags_input}▏"),
+            tail_truncate_input("Tags: ", tags_input, "▏", w),
             Style::default().fg(tokens.fg_primary),
         ),
         (
-            "Tab switch target · Enter save · Esc cancel".to_owned(),
+            truncate_display("Tab switch target · Enter save · Esc cancel", w),
             Style::default().fg(tokens.fg_muted),
         ),
     ];
@@ -325,13 +321,7 @@ fn render_bookmark(
         if y >= inner.bottom() {
             break;
         }
-        render_line(
-            frame,
-            inner.x,
-            y,
-            inner.width,
-            Line::styled(truncate_display(&text, w), style),
-        );
+        render_line(frame, inner.x, y, inner.width, Line::styled(text, style));
     }
 }
 
@@ -349,7 +339,7 @@ fn render_paste(
         inner.y,
         inner.width,
         Line::styled(
-            truncate_display(&format!("> {input}▏"), w),
+            tail_truncate_input("> ", input, "▏", w),
             Style::default().fg(tokens.accent),
         ),
     );

@@ -4,10 +4,10 @@ use ratatui::prelude::*;
 
 use crate::tui::state::{AppState, SessionState};
 use crate::tui::theme::ThemeTokens;
-use crate::tui::views::track_meta_lines;
+use crate::tui::views::{next_up_line, track_meta_lines};
 use crate::tui::widgets::{
-    art, item_title, playback_ratio, render_footer_line, render_line, scrubber, telemetry_status,
-    truncate_display,
+    art, playback_ratio, render_footer_line, render_line, scrubber, telemetry_status,
+    truncate_display, volume_label,
 };
 
 pub(super) fn render(
@@ -35,7 +35,8 @@ pub(super) fn render(
 
     // Whisper top-right status indicator without heavy chrome.
     let (status_txt, status_style) = telemetry_status(state, tokens);
-    let top_status = format!("{status_txt} · {}%", state.volume.volume.min(100));
+    let vol_txt = volume_label(state.volume.volume, state.volume.is_muted);
+    let top_status = format!("{status_txt} · {vol_txt}");
     render_line(
         frame,
         inner.x,
@@ -118,13 +119,7 @@ pub(super) fn render(
                 if y >= bar_y {
                     break;
                 }
-                let next_title = item_title(&entry.item);
-                let next_artist = entry.item.artists_display();
-                let line = if next_artist.is_empty() {
-                    format!("next · {next_title}")
-                } else {
-                    format!("next · {next_title} — {next_artist}")
-                };
+                let line = next_up_line(entry);
                 render_line(
                     frame,
                     inner.x,

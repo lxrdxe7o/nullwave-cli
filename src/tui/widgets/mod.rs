@@ -53,6 +53,62 @@ pub fn truncate_display(s: &str, max_cols: usize) -> String {
     out
 }
 
+/// Fits `prefix + value + cursor` within `max_cols`, keeping `prefix` and `cursor` visible and
+/// showing trailing graphemes of `value` prefixed by `…` when `value` overflows.
+pub fn tail_truncate_input(prefix: &str, value: &str, cursor: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let prefix_cols = display_width(prefix);
+    let cursor_cols = display_width(cursor);
+    let fixed_cols = prefix_cols.saturating_add(cursor_cols);
+    if max_cols < fixed_cols {
+        return truncate_display(&format!("{prefix}{value}{cursor}"), max_cols);
+    }
+
+    let value_budget = max_cols - fixed_cols;
+    let value_span = Span::raw(value);
+    let graphemes: Vec<&str> = value_span
+        .styled_graphemes(Style::default())
+        .map(|g| g.symbol)
+        .collect();
+    let value_cols: usize = graphemes.iter().map(|g| grapheme_cols(g)).sum();
+    if value_cols <= value_budget {
+        let mut out = String::with_capacity(prefix.len() + value.len() + cursor.len());
+        out.push_str(prefix);
+        for g in graphemes {
+            out.push_str(g);
+        }
+        out.push_str(cursor);
+        return out;
+    }
+
+    if value_budget == 0 {
+        return format!("{prefix}{cursor}");
+    }
+
+    let tail_budget = value_budget - 1;
+    let mut start_idx = graphemes.len();
+    let mut used = 0usize;
+    for (idx, g) in graphemes.iter().enumerate().rev() {
+        let w = grapheme_cols(g);
+        if tail_budget == 0 || used.saturating_add(w) > tail_budget {
+            break;
+        }
+        used = used.saturating_add(w);
+        start_idx = idx;
+    }
+
+    let mut out = String::with_capacity(prefix.len() + 3 + value.len() + cursor.len());
+    out.push_str(prefix);
+    out.push('…');
+    for g in &graphemes[start_idx..] {
+        out.push_str(g);
+    }
+    out.push_str(cursor);
+    out
+}
+
 /// Formats a duration in milliseconds as `m:ss` or `h:mm:ss`.
 pub fn format_ms(ms: u64) -> String {
     let total_secs = ms / 1000;
@@ -115,6 +171,14 @@ pub(crate) fn repeat_label(mode: RepeatMode) -> &'static str {
     }
 }
 
+pub(crate) fn volume_label(volume: u8, is_muted: bool) -> String {
+    if is_muted {
+        "MUTE".to_owned()
+    } else {
+        format!("{}%", volume.min(100))
+    }
+}
+
 pub(crate) fn volume_meter(volume: u8, is_muted: bool, segments: usize) -> String {
     let clamped = volume.min(100);
     let filled = if is_muted || segments == 0 {
@@ -126,10 +190,18 @@ pub(crate) fn volume_meter(volume: u8, is_muted: bool, segments: usize) -> Strin
     for idx in 0..segments {
         bar.push(if idx < filled { '▮' } else { '▯' });
     }
-    if is_muted {
-        format!("{bar} MUTE")
+    format!("{bar} {}", volume_label(clamped, is_muted))
+}
+
+pub(crate) fn scroll_offset(total: usize, visible: usize, selected: usize) -> usize {
+    if total == 0 || visible == 0 {
+        return 0;
+    }
+    let sel = selected.min(total - 1);
+    if total <= visible || sel < visible / 2 {
+        0
     } else {
-        format!("{bar} {clamped}%")
+        (sel - visible / 2).min(total - visible)
     }
 }
 
@@ -255,11 +327,7 @@ pub(crate) fn render_panel_list(
 
     let visible = rect.height as usize;
     let selected = state.selected_index.min(total.saturating_sub(1));
-    let offset = if total <= visible || selected < visible / 2 {
-        0
-    } else {
-        (selected - visible / 2).min(total - visible)
-    };
+    let offset = scroll_offset(total, visible, selected);
 
     for (row_offset, idx) in (offset..total).take(visible).enumerate() {
         let y = rect.y.saturating_add(row_offset as u16);
@@ -426,10 +494,11 @@ fn render_split_row(
     if total_cols == 0 {
         return;
     }
-    let right_cols = if right.is_empty() || total_cols <= display_width(prefix) + right.len() + 4 {
+    let right_w = display_width(right);
+    let right_cols = if right.is_empty() || total_cols <= display_width(prefix) + right_w + 4 {
         0
     } else {
-        display_width(right) + 2
+        right_w + 2
     };
     let left_budget = total_cols.saturating_sub(right_cols);
     let prefix_text = truncate_display(prefix, left_budget);
@@ -469,7 +538,7 @@ fn render_split_row(
         let gap = total_cols
             .saturating_sub(prefix_cols)
             .saturating_sub(label_cols)
-            .saturating_sub(display_width(right));
+            .saturating_sub(right_w);
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(
             right.to_owned(),
@@ -478,4 +547,92 @@ fn render_split_row(
     }
 
     render_line(frame, x, y, total_cols as u16, Line::from(spans));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::palette::Rgb;
+    use crate::config::ThemeMode;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn tail_truncate_input_keeps_prefix_cursor_and_trailing_graphemes() {
+        assert_eq!(tail_truncate_input("> ", "abc", "▏", 0), "");
+        assert_eq!(tail_truncate_input("> ", "abc", "▏", 2), ">…");
+        assert_eq!(tail_truncate_input("> ", "abc", "▏", 3), "> ▏");
+        assert_eq!(tail_truncate_input("> ", "abc", "▏", 4), "> …▏");
+        assert_eq!(tail_truncate_input("> ", "abc", "▏", 5), "> …c▏");
+        assert_eq!(tail_truncate_input("> ", "abc", "▏", 6), "> abc▏");
+        assert_eq!(tail_truncate_input("> ", "abc", "▏", 20), "> abc▏");
+
+        // Wide CJK/emoji and combining marks never split graphemes or exceed max_cols.
+        let cjk = "東京フラッシュ";
+        assert_eq!(tail_truncate_input("> ", cjk, "▏", 10), "> …ッシュ▏");
+        assert_eq!(tail_truncate_input("> ", cjk, "▏", 9), "> …シュ▏");
+        assert_eq!(tail_truncate_input("> ", cjk, "▏", 5), "> …▏");
+
+        let combined = "xxcafe\u{0301}";
+        assert_eq!(
+            tail_truncate_input("Tags: ", combined, "▏", 13),
+            "Tags: xxcafe\u{0301}▏"
+        );
+        assert_eq!(
+            tail_truncate_input("Tags: ", combined, "▏", 12),
+            "Tags: …cafe\u{0301}▏"
+        );
+        assert_eq!(
+            tail_truncate_input("Tags: ", combined, "▏", 11),
+            "Tags: …afe\u{0301}▏"
+        );
+        let emoji = "prefix👩‍💻";
+        assert_eq!(tail_truncate_input("> ", emoji, "▏", 7), "> …x👩‍💻▏");
+        assert_eq!(tail_truncate_input("> ", emoji, "▏", 6), "> …👩‍💻▏");
+        assert_eq!(tail_truncate_input("> ", emoji, "▏", 5), "> …▏");
+
+        for max_cols in 0..=16 {
+            for val in [cjk, combined, emoji] {
+                let out = tail_truncate_input("Tags: ", val, "▏", max_cols);
+                assert!(
+                    display_width(&out) <= max_cols,
+                    "`{out}` exceeded max_cols={max_cols}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_split_row_measures_right_label_by_display_width() {
+        let tokens = ThemeTokens::resolve(ThemeMode::Mono, Rgb::default(), true);
+        let mut term = Terminal::new(TestBackend::new(11, 1)).unwrap();
+        term.draw(|f| {
+            // prefix=2 cols ("  "), right="東京" (display_width=4, byte len=6).
+            // 2 + 4 + 4 = 10 < 11 => right fits cleanly on the right!
+            render_split_row(
+                f,
+                0,
+                0,
+                11,
+                "  ",
+                Style::default(),
+                "Song",
+                "",
+                "東京",
+                false,
+                &tokens,
+            );
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut row = String::new();
+        let mut skip = 0usize;
+        for x in 0..11 {
+            let sym = buf[(x, 0)].symbol();
+            if skip == 0 {
+                row.push_str(sym);
+            }
+            skip = skip.max(display_width(sym)).saturating_sub(1);
+        }
+        assert_eq!(row, "  So…  東京");
+    }
 }

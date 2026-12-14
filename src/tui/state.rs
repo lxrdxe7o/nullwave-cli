@@ -197,6 +197,7 @@ impl AppState {
                     self.pending_queue_steps = 0;
                     self.clamp_selection();
                     self.clamp_quick_palette();
+                    self.normalize_bookmark_modal();
                     self.clear_art(now);
                 } else if matches!(
                     self.session,
@@ -228,6 +229,7 @@ impl AppState {
                 self.available_actions = st.available_actions;
                 self.freeze_inactive_playback(now);
                 self.refresh_session_from_playback();
+                self.normalize_bookmark_modal();
                 self.refresh_art_after_item_change(prev_uri.as_deref(), prev_cover.as_deref(), now)
             }
             SoloistEvent::TrackChanged { item } => {
@@ -251,6 +253,7 @@ impl AppState {
                 self.current_item = item;
                 self.position_synced_at = now;
                 self.refresh_session_from_playback();
+                self.normalize_bookmark_modal();
                 self.refresh_art_after_item_change(prev_uri.as_deref(), prev_cover.as_deref(), now)
             }
             SoloistEvent::PlaybackChanged { status, position } => {
@@ -297,6 +300,7 @@ impl AppState {
                     return None;
                 }
                 self.context = context;
+                self.normalize_bookmark_modal();
                 None
             }
             SoloistEvent::QueueChanged { previous, upcoming } => {
@@ -395,6 +399,27 @@ impl AppState {
             self.selected_index = 0;
         } else if self.selected_index >= len {
             self.selected_index = len - 1;
+        }
+    }
+
+    /// Returns `(has_bookmarkable_track, has_bookmarkable_context)` gated on `parse_spotify_uri`.
+    pub(crate) fn bookmark_targets(&self) -> (bool, bool) {
+        let has_track = self
+            .current_item
+            .as_ref()
+            .is_some_and(|i| parse_spotify_uri(&i.uri).is_ok());
+        let has_context = self
+            .context
+            .as_ref()
+            .is_some_and(|c| parse_spotify_uri(&c.uri).is_ok());
+        (has_track, has_context)
+    }
+
+    /// Normalizes `ModalState::Bookmark` target selection against live playback targets.
+    pub(crate) fn normalize_bookmark_modal(&mut self) {
+        let (has_track, has_context) = self.bookmark_targets();
+        if let ModalState::Bookmark { kind_context, .. } = &mut self.modal {
+            *kind_context = normalize_bookmark_target(has_track, has_context, *kind_context);
         }
     }
 
@@ -563,6 +588,20 @@ impl AppState {
             uri: new_uri.to_owned(),
             cover_url: cover_url.to_owned(),
         })
+    }
+}
+
+pub(crate) fn normalize_bookmark_target(
+    has_track: bool,
+    has_context: bool,
+    kind_context: bool,
+) -> bool {
+    if !has_context && has_track {
+        false
+    } else if !has_track && has_context {
+        true
+    } else {
+        kind_context
     }
 }
 
@@ -1321,5 +1360,97 @@ mod tests {
         assert_eq!(state.next_wake_deadline(), Some(t_clear + TOAST_DURATION));
         state.tick(t_clear + TOAST_DURATION);
         assert_eq!(state.next_wake_deadline(), None);
+    }
+
+    #[test]
+    fn apply_soloist_event_normalizes_bookmark_modal_on_live_updates() {
+        let t0 = Instant::now();
+        let mut state = AppState::new(&Config::default(), CratesStore::default(), t0);
+        let track = make_track(
+            "spotify:track:1111111111111111111111",
+            "Track A",
+            "Artist A",
+            "",
+            180_000,
+        );
+        let ctx = PlaybackContext {
+            uri: "spotify:album:2222222222222222222222".into(),
+            kind: "album".into(),
+        };
+
+        state.apply_soloist_event(
+            SoloistEvent::PlaybackState(PlaybackState {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                item: Some(track.clone()),
+                context: Some(ctx.clone()),
+                ..Default::default()
+            }),
+            t0,
+        );
+        state.modal = ModalState::Bookmark {
+            kind_context: true,
+            tags_input: "focus".into(),
+        };
+
+        // ContextChanged { context: None } flips kind_context -> false immediately.
+        state.apply_soloist_event(SoloistEvent::ContextChanged { context: None }, t0);
+        assert_eq!(
+            state.modal,
+            ModalState::Bookmark {
+                kind_context: false,
+                tags_input: "focus".into(),
+            }
+        );
+
+        // TrackChanged { item: None } when context exists flips kind_context -> true.
+        state.apply_soloist_event(SoloistEvent::ContextChanged { context: Some(ctx) }, t0);
+        state.modal = ModalState::Bookmark {
+            kind_context: false,
+            tags_input: "focus".into(),
+        };
+        state.apply_soloist_event(SoloistEvent::TrackChanged { item: None }, t0);
+        assert_eq!(
+            state.modal,
+            ModalState::Bookmark {
+                kind_context: true,
+                tags_input: "focus".into(),
+            }
+        );
+
+        // PlaybackState dropping context flips kind_context -> false.
+        state.apply_soloist_event(
+            SoloistEvent::PlaybackState(PlaybackState {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                item: Some(track),
+                context: None,
+                ..Default::default()
+            }),
+            t0,
+        );
+        assert_eq!(
+            state.modal,
+            ModalState::Bookmark {
+                kind_context: false,
+                tags_input: "focus".into(),
+            }
+        );
+
+        // AuthState { logged_in: false } keeps modal stable while clearing targets.
+        state.modal = ModalState::Bookmark {
+            kind_context: true,
+            tags_input: "focus".into(),
+        };
+        state.apply_soloist_event(SoloistEvent::AuthState { logged_in: false }, t0);
+        assert_eq!(state.current_item, None);
+        assert_eq!(state.context, None);
+        assert_eq!(
+            state.modal,
+            ModalState::Bookmark {
+                kind_context: true,
+                tags_input: "focus".into(),
+            }
+        );
     }
 }

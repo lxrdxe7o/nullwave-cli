@@ -6,10 +6,10 @@ use crate::tui::state::AppState;
 use crate::tui::theme::ThemeTokens;
 use crate::tui::views::{
     horizontal_inset, render_panel_tabs, render_section_divider, render_split_bar,
-    split_stage_columns, track_meta_lines,
+    shuffle_repeat_spans, split_stage_columns, track_meta_lines,
 };
 use crate::tui::widgets::{
-    art, playback_ratio, render_footer_line, render_line, render_panel_list, repeat_label,
+    art, display_width, playback_ratio, render_footer_line, render_line, render_panel_list,
     scrubber, telemetry_status, truncate_display, volume_meter,
 };
 
@@ -36,7 +36,6 @@ pub(super) fn render(
     render_section_divider(frame, area.x, area.y + 1, area.width, tokens);
 
     // Bottom rows: 2-row nullwave scrubber + 1-row footer
-    let bottom_h = 3u16;
     let footer_y = area.bottom().saturating_sub(1);
     let scrubber_y = footer_y.saturating_sub(2);
     let stage_top = area.y + 2;
@@ -56,7 +55,7 @@ pub(super) fn render(
         .as_secs_f64()
         * 3.4;
 
-    if scrubber_y >= stage_top && bottom_h >= 3 {
+    if scrubber_y >= stage_top {
         scrubber::render_nullwave_rail(
             frame,
             Rect::new(area.x, scrubber_y, area.width, 2),
@@ -103,30 +102,11 @@ fn render_telemetry_header(frame: &mut Frame, area: Rect, state: &AppState, toke
         ));
     }
 
-    let shuf_style = if state.options.shuffle {
-        Style::default().fg(tokens.accent)
-    } else {
-        Style::default().fg(tokens.fg_muted)
-    };
-    let rpt_style = if state.options.repeat != crate::soloist::RepeatMode::Off {
-        Style::default().fg(tokens.accent)
-    } else {
-        Style::default().fg(tokens.fg_muted)
-    };
+    let [shuf, sp, rpt] = shuffle_repeat_spans(&state.options, tokens);
     let right = vec![
-        Span::styled(
-            if state.options.shuffle {
-                "SHUF"
-            } else {
-                "shuf"
-            },
-            shuf_style,
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("RPT:{}", repeat_label(state.options.repeat)),
-            rpt_style,
-        ),
+        shuf,
+        sp,
+        rpt,
         Span::raw("  "),
         Span::styled(
             volume_meter(state.volume.volume, state.volume.is_muted, 5),
@@ -157,9 +137,11 @@ fn render_stage(frame: &mut Frame, stage: Rect, state: &mut AppState, tokens: &T
     let rw = right_rect.width as usize;
     let mut y = right_rect.y;
 
+    let badge_cols = speed_badge.as_ref().map_or(0, |b| display_width(b) + 2);
+    let show_badge = speed_badge.filter(|_| rw > badge_cols);
     let title_text = truncate_display(
         &title,
-        rw.saturating_sub(speed_badge.as_ref().map_or(0, |b| b.len() + 2)),
+        rw.saturating_sub(if show_badge.is_some() { badge_cols } else { 0 }),
     );
     let mut title_spans = vec![Span::styled(
         title_text,
@@ -167,7 +149,7 @@ fn render_stage(frame: &mut Frame, stage: Rect, state: &mut AppState, tokens: &T
             .fg(tokens.fg_primary)
             .add_modifier(Modifier::BOLD),
     )];
-    if let Some(badge) = speed_badge {
+    if let Some(badge) = show_badge {
         title_spans.push(Span::raw("  "));
         title_spans.push(Span::styled(badge, Style::default().fg(tokens.accent)));
     }

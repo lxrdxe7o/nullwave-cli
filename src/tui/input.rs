@@ -7,7 +7,7 @@ use crate::crates_store::{
     CrateEntry, EntityKind, LiveBookmarkMeta, build_live_crate_entry, parse_spotify_uri,
 };
 use crate::soloist::SoloistCommand;
-use crate::tui::state::{ActivePanel, AppState, ModalState};
+use crate::tui::state::{ActivePanel, AppState, ModalState, normalize_bookmark_target};
 
 const MAX_QUEUE_STEP_JUMP: usize = 15;
 const SEEK_SMALL_MS: i64 = 5_000;
@@ -167,14 +167,7 @@ fn handle_normal_key(state: &mut AppState, key: KeyEvent, now: Instant) -> Vec<U
             Vec::new()
         }
         KeyCode::Char('b') => {
-            let has_track = state
-                .current_item
-                .as_ref()
-                .is_some_and(|i| !i.uri.trim().is_empty());
-            let has_context = state
-                .context
-                .as_ref()
-                .is_some_and(|c| !c.uri.trim().is_empty());
+            let (has_track, has_context) = state.bookmark_targets();
             if !has_track && !has_context {
                 state.set_toast("Nothing playing to bookmark", now);
             } else {
@@ -296,21 +289,8 @@ fn handle_modal_key(
             mut kind_context,
             mut tags_input,
         } => {
-            let has_track = state
-                .current_item
-                .as_ref()
-                .is_some_and(|i| !i.uri.trim().is_empty());
-            let has_context = state
-                .context
-                .as_ref()
-                .is_some_and(|c| !c.uri.trim().is_empty());
-
-            // Normalize stale mode if track or context disappeared while modal stayed open.
-            if !has_context && has_track {
-                kind_context = false;
-            } else if !has_track && has_context {
-                kind_context = true;
-            }
+            let (has_track, has_context) = state.bookmark_targets();
+            kind_context = normalize_bookmark_target(has_track, has_context, kind_context);
 
             match key.code {
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
@@ -1229,5 +1209,42 @@ mod tests {
             }
             other => panic!("expected SaveCrate, got {other:?}"),
         }
+
+        // 4. Unbookmarkable track URI (spotify:local:...) with valid context opens Bookmark on context;
+        //    both unbookmarkable refuses to open Bookmark and shows toast.
+        state.modal = ModalState::None;
+        state.toast = None;
+        state.current_item = Some(make_entry(
+            "spotify:local:Artist:Album:Song:123",
+            "Local Track",
+            "Artist",
+            None,
+        ));
+        state.context = Some(PlaybackContext {
+            uri: "spotify:album:1111111111111111111111".into(),
+            kind: "album".into(),
+        });
+        handle_key(&mut state, key(KeyCode::Char('b')), t0);
+        assert_eq!(
+            state.modal,
+            ModalState::Bookmark {
+                kind_context: true,
+                tags_input: String::new(),
+            }
+        );
+
+        state.modal = ModalState::None;
+        state.context = Some(PlaybackContext {
+            uri: String::new(),
+            kind: "playlist".into(),
+        });
+        handle_key(&mut state, key(KeyCode::Char('b')), t0);
+        assert_eq!(state.modal, ModalState::None);
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Nothing playing"))
+        );
     }
 }

@@ -5,9 +5,10 @@ use ratatui::prelude::*;
 use crate::soloist::PlaybackStatus;
 use crate::tui::state::{AppState, SessionState};
 use crate::tui::theme::ThemeTokens;
+use crate::tui::views::next_up_line;
 use crate::tui::widgets::{
     display_width, format_ms, item_title, playback_ratio, render_footer_line, render_line,
-    scrubber, truncate_display,
+    scrubber, truncate_display, volume_label,
 };
 
 pub(super) fn render(
@@ -57,15 +58,7 @@ pub(super) fn render(
             SessionState::PairedIdle => "standby · [A] activate · [?] keys".to_owned(),
             _ => state.upcoming.first().map_or_else(
                 || "[Space] play  [v] view  [/] palette  [?] keys".to_owned(),
-                |next| {
-                    let title = item_title(&next.item);
-                    let artist = next.item.artists_display();
-                    if artist.is_empty() {
-                        format!("next · {title}")
-                    } else {
-                        format!("next · {title} — {artist}")
-                    }
-                },
+                next_up_line,
             ),
         };
         render_footer_line(
@@ -145,17 +138,17 @@ fn render_strip_row0(
     };
 
     let right_text = if state.current_item.is_some() {
-        let vol = state.volume.volume.min(100);
+        let vol = volume_label(state.volume.volume, state.volume.is_muted);
         if w >= 36 {
             format!(
-                "{}/{}  {vol}%",
+                "{}/{}  {vol}",
                 format_ms(elapsed_ms),
                 format_ms(duration_ms)
             )
         } else if w >= 24 {
             format!("{}/{}", format_ms(elapsed_ms), format_ms(duration_ms))
         } else if w >= 16 {
-            format!("{vol}%")
+            vol
         } else {
             String::new()
         }

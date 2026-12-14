@@ -261,9 +261,11 @@ impl Config {
             })?;
         }
         let serialized = toml::to_string_pretty(self).map_err(ConfigError::Serialize)?;
-        write_config_file(path, serialized.as_bytes()).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
+        write_atomic(path, ".config", serialized.as_bytes(), true).map_err(|source| {
+            ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
         })
     }
 
@@ -289,7 +291,7 @@ impl Config {
     }
 }
 
-fn non_empty_parent(path: &Path) -> Option<&Path> {
+pub(crate) fn non_empty_parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
@@ -322,14 +324,19 @@ fn resolve_default_config_dir(
         .ok_or(ConfigError::MissingHomeDir)
 }
 
-fn open_unique_temp(parent: &Path) -> io::Result<(PathBuf, fs::File)> {
+fn open_unique_temp(
+    parent: &Path,
+    tmp_prefix: &str,
+    mode_0600: bool,
+) -> io::Result<(PathBuf, fs::File)> {
+    let _ = mode_0600;
     for _ in 0..16 {
         let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".config.{}.{}.tmp", std::process::id(), seq));
+        let tmp_path = parent.join(format!("{tmp_prefix}.{}.{}.tmp", std::process::id(), seq));
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        {
+        if mode_0600 {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
@@ -350,9 +357,11 @@ fn write_and_rename(
     tmp_path: &Path,
     target: &Path,
     bytes: &[u8],
+    mode_0600: bool,
 ) -> io::Result<()> {
+    let _ = mode_0600;
     #[cfg(unix)]
-    {
+    if mode_0600 {
         use std::os::unix::fs::PermissionsExt;
         // Guard against restrictive or unexpected umask before exposing data on disk.
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -364,10 +373,15 @@ fn write_and_rename(
     fs::rename(tmp_path, target)
 }
 
-fn write_config_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(
+    path: &Path,
+    tmp_prefix: &str,
+    bytes: &[u8],
+    mode_0600: bool,
+) -> io::Result<()> {
     let parent = non_empty_parent(path).unwrap_or_else(|| Path::new("."));
-    let (tmp_path, file) = open_unique_temp(parent)?;
-    let res = write_and_rename(file, &tmp_path, path, bytes);
+    let (tmp_path, file) = open_unique_temp(parent, tmp_prefix, mode_0600)?;
+    let res = write_and_rename(file, &tmp_path, path, bytes, mode_0600);
     if res.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
@@ -375,7 +389,7 @@ fn write_config_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::error::Error;
     use std::ffi::OsString;
@@ -383,10 +397,10 @@ mod tests {
 
     static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-    struct TempTestDir(PathBuf);
+    pub(crate) struct TempTestDir(PathBuf);
 
     impl TempTestDir {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let id = TEST_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
             let path = std::env::temp_dir().join(format!(
                 "nullwave_{label}_{}_{}",
@@ -398,7 +412,7 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }

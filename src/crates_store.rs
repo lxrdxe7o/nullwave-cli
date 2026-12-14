@@ -1,12 +1,11 @@
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+use crate::config::{non_empty_parent, write_atomic};
 
 /// Spotify catalog entity type supported by Soloist and local crates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,14 +21,20 @@ pub enum EntityKind {
 
 impl EntityKind {
     fn from_segment(segment: &str) -> Result<Self, UriError> {
-        match segment {
-            "track" => Ok(Self::Track),
-            "album" => Ok(Self::Album),
-            "playlist" => Ok(Self::Playlist),
-            "episode" => Ok(Self::Episode),
-            "show" => Ok(Self::Show),
-            "artist" => Ok(Self::Artist),
-            other => Err(UriError::UnsupportedKind(other.to_owned())),
+        if segment.eq_ignore_ascii_case("track") {
+            Ok(Self::Track)
+        } else if segment.eq_ignore_ascii_case("album") {
+            Ok(Self::Album)
+        } else if segment.eq_ignore_ascii_case("playlist") {
+            Ok(Self::Playlist)
+        } else if segment.eq_ignore_ascii_case("episode") {
+            Ok(Self::Episode)
+        } else if segment.eq_ignore_ascii_case("show") {
+            Ok(Self::Show)
+        } else if segment.eq_ignore_ascii_case("artist") {
+            Ok(Self::Artist)
+        } else {
+            Err(UriError::UnsupportedKind(segment.to_owned()))
         }
     }
 }
@@ -193,16 +198,26 @@ struct CratesFileRef<'a> {
 /// Errors returned while loading or saving `crates.toml`.
 #[derive(Debug)]
 pub enum StoreError {
-    Io(io::Error),
-    Parse(toml::de::Error),
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
     Serialize(toml::ser::Error),
 }
 
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "crates store I/O error: {err}"),
-            Self::Parse(err) => write!(f, "failed to parse crates store: {err}"),
+            Self::Io { path, source } => {
+                write!(f, "I/O error at {}: {}", path.display(), source)
+            }
+            Self::Parse { path, source } => {
+                write!(f, "failed to parse {}: {}", path.display(), source)
+            }
             Self::Serialize(err) => write!(f, "failed to serialize crates store: {err}"),
         }
     }
@@ -211,22 +226,10 @@ impl fmt::Display for StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(err) => Some(err),
-            Self::Parse(err) => Some(err),
+            Self::Io { source, .. } => Some(source),
+            Self::Parse { source, .. } => Some(source),
             Self::Serialize(err) => Some(err),
         }
-    }
-}
-
-impl From<io::Error> for StoreError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-impl From<toml::de::Error> for StoreError {
-    fn from(err: toml::de::Error) -> Self {
-        Self::Parse(err)
     }
 }
 
@@ -242,9 +245,17 @@ impl CratesStore {
         let raw = match fs::read_to_string(path) {
             Ok(content) => content,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(StoreError::Io(err)),
+            Err(source) => {
+                return Err(StoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
         };
-        let parsed: CratesFile = toml::from_str(&raw)?;
+        let parsed: CratesFile = toml::from_str(&raw).map_err(|source| StoreError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Ok(Self {
             entries: parsed.entries,
         })
@@ -253,18 +264,32 @@ impl CratesStore {
     /// Atomically persists crates to `path` via a sibling temporary file and rename.
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
         if let Some(parent) = non_empty_parent(path) {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
         }
         let serialized = toml::to_string_pretty(&CratesFileRef {
             entries: &self.entries,
         })?;
-        write_atomic(path, serialized.as_bytes())?;
+        write_atomic(path, ".crates", serialized.as_bytes(), false).map_err(|source| {
+            StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
         Ok(())
     }
 
     /// Inserts or updates a crate entry keyed by normalized URI. Returns `true` if newly inserted.
     pub fn add(&mut self, mut entry: CrateEntry) -> bool {
-        let normalized_uri = normalize_uri_str(&entry.uri);
+        let normalized_uri = match parse_spotify_uri(&entry.uri) {
+            Ok(parsed) => {
+                entry.kind = parsed.kind;
+                parsed.to_string()
+            }
+            Err(_) => entry.uri.trim().to_owned(),
+        };
         let clean_name = entry.name.trim();
         let clean_subtitle = entry.subtitle.trim();
         let clean_added_at = entry.added_at.trim();
@@ -282,7 +307,7 @@ impl CratesStore {
             if !clean_subtitle.is_empty() {
                 existing.subtitle = clean_subtitle.to_owned();
             }
-            if existing.added_at.is_empty() && !clean_added_at.is_empty() {
+            if existing.added_at.trim().is_empty() && !clean_added_at.is_empty() {
                 existing.added_at = clean_added_at.to_owned();
             }
             merge_tags(&mut existing.tags, entry.tags);
@@ -307,12 +332,16 @@ impl CratesStore {
             return None;
         }
 
-        let normalized_query = normalize_uri_str(trimmed);
-        if let Some(idx) = self
-            .entries
-            .iter()
-            .position(|e| e.uri == trimmed || normalize_uri_str(&e.uri) == normalized_query)
-        {
+        if let Ok(parsed) = parse_spotify_uri(trimmed) {
+            let canonical = parsed.to_string();
+            return self
+                .entries
+                .iter()
+                .position(|e| e.uri == trimmed || normalize_uri_str(&e.uri) == canonical)
+                .map(|idx| self.entries.remove(idx));
+        }
+
+        if let Some(idx) = self.entries.iter().position(|e| e.uri == trimmed) {
             return Some(self.entries.remove(idx));
         }
 
@@ -336,7 +365,7 @@ impl CratesStore {
 
     /// Returns entry indices matching optional `tag` and fuzzy `query`, sorted best-match first.
     pub fn search(&self, query: &str, tag: Option<&str>) -> Vec<usize> {
-        let tag_filter = tag.map(str::trim);
+        let tag_filter = tag.map(str::trim).filter(|t| !t.is_empty());
         let trimmed_query = query.trim();
 
         if trimmed_query.is_empty() {
@@ -401,7 +430,7 @@ fn merge_tags(target: &mut Vec<String>, incoming: Vec<String>) {
         }
         if !target
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(clean))
+            .any(|existing| existing.trim().eq_ignore_ascii_case(clean))
         {
             target.push(clean.to_owned());
         }
@@ -410,7 +439,10 @@ fn merge_tags(target: &mut Vec<String>, incoming: Vec<String>) {
 
 fn matches_tag(entry: &CrateEntry, tag_filter: Option<&str>) -> bool {
     match tag_filter {
-        Some(filter) => entry.tags.iter().any(|t| t.eq_ignore_ascii_case(filter)),
+        Some(filter) => entry
+            .tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(filter)),
         None => true,
     }
 }
@@ -428,8 +460,10 @@ fn score_entry(entry: &CrateEntry, needle: &[char]) -> Option<i64> {
     consider(&entry.name, 100);
     if !entry.subtitle.is_empty() {
         consider(&entry.subtitle, 50);
-        let combined = format!("{} {}", entry.subtitle, entry.name);
-        consider(&combined, 0);
+        let sub_name = format!("{} {}", entry.subtitle, entry.name);
+        consider(&sub_name, 0);
+        let name_sub = format!("{} {}", entry.name, entry.subtitle);
+        consider(&name_sub, 0);
     }
     for tag in &entry.tags {
         consider(tag, 30);
@@ -525,82 +559,13 @@ fn fuzzy_score_field(field: &str, needle: &[char]) -> Option<i64> {
     Some(bonus + subseq)
 }
 
-fn non_empty_parent(path: &Path) -> Option<&Path> {
-    path.parent().filter(|p| !p.as_os_str().is_empty())
-}
-
-fn open_unique_temp(parent: &Path) -> io::Result<(PathBuf, fs::File)> {
-    for _ in 0..16 {
-        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".crates.{}.{}.tmp", std::process::id(), seq));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => return Ok((tmp_path, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "exhausted unique temp file names",
-    ))
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = non_empty_parent(path).unwrap_or_else(|| Path::new("."));
-    let (tmp_path, mut file) = open_unique_temp(parent)?;
-    let res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_data()?;
-        // Close the handle before renaming so Windows does not fail with a sharing violation.
-        drop(file);
-        fs::rename(&tmp_path, path)
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    res
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::TempTestDir;
     use std::error::Error;
     use std::ffi::OsString;
     use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempTestDir(PathBuf);
-
-    impl TempTestDir {
-        fn new(label: &str) -> Self {
-            let id = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "nullwave_crates_{label}_{}_{}",
-                std::process::id(),
-                id
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempTestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn parses_canonical_uris_and_regional_urls_with_tracking_params() {
@@ -632,8 +597,9 @@ mod tests {
         assert_eq!(show.kind, EntityKind::Show);
         assert_eq!(show.to_string(), "spotify:show:4rOoJ6Egrf8K2IrywzwOMk");
 
-        let artist = parse_spotify_uri("Spotify:artist:4Z8W4fKeB5YxbusRsdQVPb").unwrap();
+        let artist = parse_spotify_uri("Spotify:Artist:4Z8W4fKeB5YxbusRsdQVPb").unwrap();
         assert_eq!(artist.kind, EntityKind::Artist);
+        assert_eq!(artist.to_string(), "spotify:artist:4Z8W4fKeB5YxbusRsdQVPb");
 
         let regional_with_slash_in_query = parse_spotify_uri(
             "https://open.spotify.com/intl-en-GB/track/abc12?redirect=foo/bar#1:23",
@@ -785,8 +751,13 @@ mod tests {
 
         assert_eq!(reloaded.search("huwd", Some("focus")), vec![0]);
         assert_eq!(reloaded.search("huwd", Some(" Focus ")), vec![0]);
+        assert_eq!(reloaded.search("huwd", Some("")), vec![0]);
+        assert_eq!(reloaded.search("huwd", Some("   ")), vec![0]);
+        assert_eq!(reloaded.search("", Some("")), vec![0]);
         assert!(reloaded.search("huwd", Some("metal")).is_empty());
         assert_eq!(reloaded.search("   ", None), vec![0]);
+        assert_eq!(reloaded.search("hurry m83", None), vec![0]);
+        assert_eq!(reloaded.search("m83 hurry", None), vec![0]);
 
         let dir_entries: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -873,18 +844,19 @@ mod tests {
         let bad_path = dir.path().join("bad.toml");
         fs::write(&bad_path, "[[crate]\nname = 123").unwrap();
         let err = CratesStore::load(&bad_path).unwrap_err();
-        assert!(matches!(err, StoreError::Parse(_)));
+        assert!(matches!(err, StoreError::Parse { ref path, .. } if path == &bad_path));
         assert!(err.source().is_some());
         assert!(err.to_string().contains("failed to parse"));
+        assert!(err.to_string().contains(&bad_path.display().to_string()));
 
         let io_err = CratesStore::load(dir.path()).unwrap_err();
-        assert!(matches!(io_err, StoreError::Io(_)));
+        assert!(matches!(io_err, StoreError::Io { ref path, .. } if path == dir.path()));
         assert!(io_err.source().is_some());
 
         let target_is_dir = dir.path().join("dir_target.toml");
         fs::create_dir_all(&target_is_dir).unwrap();
         let save_err = minimal.save(&target_is_dir).unwrap_err();
-        assert!(matches!(save_err, StoreError::Io(_)));
+        assert!(matches!(save_err, StoreError::Io { ref path, .. } if path == &target_is_dir));
 
         let remaining: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
@@ -895,5 +867,56 @@ mod tests {
                 .iter()
                 .any(|n| n.to_string_lossy().ends_with(".tmp"))
         );
+    }
+
+    #[test]
+    fn handles_untrimmed_toml_whitespace_uri_kind_sync_unmatched_uri_rm_and_utf8_search() {
+        let dir = TempTestDir::new("polish");
+        let path = dir.path().join("crates.toml");
+        fs::write(
+            &path,
+            "[[crate]]\nname = \"track 111\"\nkind = \"track\"\nuri = \"spotify:track:99999999\"\ntags = [\"  focus  \", \"   \"]\nadded_at = \"   \"\n",
+        )
+        .unwrap();
+
+        let mut store = CratesStore::load(&path).unwrap();
+        assert_eq!(store.search("", Some("focus")), vec![0]);
+        assert_eq!(store.search("track", Some("")), vec![0]);
+
+        // Unmatched valid Spotify URI must return None instead of fuzzy-removing "track 111".
+        assert!(
+            store
+                .remove_matching("https://open.spotify.com/track/1111111111111111111111")
+                .is_none()
+        );
+        assert_eq!(store.entries().len(), 1);
+
+        // Deduping against hand-edited entry preserves trimmed tag uniqueness and populates whitespace added_at.
+        let inserted = store.add(CrateEntry {
+            name: "Track 111".into(),
+            subtitle: "Artist".into(),
+            kind: EntityKind::Album, // intentionally mismatched; should sync to Track from URI
+            uri: "spotify:track:99999999".into(),
+            tags: vec!["Focus".into(), "late".into()],
+            added_at: "2026-12-14".into(),
+        });
+        assert!(!inserted);
+        assert_eq!(store.entries()[0].kind, EntityKind::Track);
+        assert_eq!(store.entries()[0].added_at, "2026-12-14");
+        assert_eq!(store.entries()[0].tags, vec!["  focus  ", "   ", "late"]);
+
+        // Adding a new entry with mismatched kind syncs kind from URI.
+        assert!(store.add(CrateEntry {
+            name: "東京 🎧 Midnight".into(),
+            subtitle: "Björk".into(),
+            kind: EntityKind::Track, // intentionally mismatched; URI is album
+            uri: "https://open.spotify.com/album/77777777".into(),
+            tags: vec!["東京".into()],
+            added_at: "2026-12-14".into(),
+        }));
+        assert_eq!(store.entries()[1].kind, EntityKind::Album);
+        assert_eq!(store.search("東京", None), vec![1]);
+        assert_eq!(store.search("🎧night", None), vec![1]);
+        assert_eq!(store.search("björ", None), vec![1]);
     }
 }

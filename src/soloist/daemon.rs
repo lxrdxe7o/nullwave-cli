@@ -504,13 +504,14 @@ fn spawn_and_wait_daemon_with_timeout(
     Err(DaemonError::ConnectTimeout(start_timeout))
 }
 
-fn reap_detached_child(mut child: std::process::Child) {
+fn reap_detached_child(child: std::process::Child) {
     #[cfg(unix)]
     {
         // Reap the detached child asynchronously so it never lingers as a zombie while nullwave stays open.
         let _ = thread::Builder::new()
             .name("soloist-reaper".to_owned())
             .spawn(move || {
+                let mut child = child;
                 let _ = child.wait();
             });
     }
@@ -545,14 +546,82 @@ fn proc_stat_state(stat: &str) -> Option<char> {
 }
 
 #[cfg(any(unix, test))]
-fn matches_process_identity(comm: &str, cmdline: &str, expected: &str) -> bool {
-    let expected_lower = expected.to_ascii_lowercase();
-    let comm_lower = comm.to_ascii_lowercase();
-    let cmdline_norm = cmdline.replace('\0', " ").to_ascii_lowercase();
-    let matches_target = |needle: &str| {
-        !needle.is_empty() && (comm_lower.contains(needle) || cmdline_norm.contains(needle))
+fn is_unix_shell(name: &str) -> bool {
+    matches!(name, "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh")
+}
+
+#[cfg(any(unix, test))]
+fn unix_token_matches(token: &str, expected_lower: &str) -> bool {
+    let base = token
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    if stem.is_empty() {
+        return false;
+    }
+    let matches_name = |target: &str| {
+        !target.is_empty()
+            && (stem == target
+                || stem
+                    .strip_prefix(target)
+                    .is_some_and(|rest| rest.starts_with(['-', '_'])))
     };
-    matches_target(&expected_lower) || matches_target("soloist")
+    matches_name("soloist") || matches_name(expected_lower)
+}
+
+#[cfg(any(unix, test))]
+fn matches_process_identity(comm: &str, cmdline: &str, expected: &str) -> bool {
+    let expected_lower = expected.trim().to_ascii_lowercase();
+    let comm_trimmed = comm.trim().to_ascii_lowercase();
+    if !comm_trimmed.is_empty()
+        && (unix_token_matches(&comm_trimmed, &expected_lower)
+            || (comm_trimmed.len() == 15
+                && (expected_lower.starts_with(&comm_trimmed)
+                    || "soloist".starts_with(&comm_trimmed))))
+    {
+        return true;
+    }
+
+    let args: Vec<&str> = if cmdline.contains('\0') {
+        cmdline.split('\0').filter(|s| !s.is_empty()).collect()
+    } else {
+        cmdline.split_whitespace().collect()
+    };
+    let Some(&argv0) = args.first() else {
+        return false;
+    };
+    if unix_token_matches(argv0, &expected_lower) {
+        return true;
+    }
+
+    // Shebang (`#!`) scripts run under an interpreter with the script path in `argv[1]` (or after `env`).
+    let interp = argv0.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    if is_unix_shell(&interp) {
+        return args.get(1).is_some_and(|arg1| {
+            !arg1.starts_with('-') && unix_token_matches(arg1, &expected_lower)
+        });
+    }
+    if interp == "env" {
+        let mut after_flags = args[1..]
+            .iter()
+            .copied()
+            .skip_while(|a| a.starts_with('-') || a.contains('='));
+        if let Some(first) = after_flags.next() {
+            if unix_token_matches(first, &expected_lower) {
+                return true;
+            }
+            let sub = first.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if is_unix_shell(&sub) {
+                return after_flags.next().is_some_and(|s| {
+                    !s.starts_with('-') && unix_token_matches(s, &expected_lower)
+                });
+            }
+        }
+    }
+    false
 }
 
 #[cfg(any(unix, test))]
@@ -588,7 +657,8 @@ fn windows_image_matches(image: &str, expected: &str) -> bool {
     };
     let img_stem = norm(image);
     let exp_stem = norm(expected);
-    (!exp_stem.is_empty() && img_stem.contains(&exp_stem)) || img_stem.contains("soloist")
+    !img_stem.is_empty()
+        && (img_stem == "soloist" || (!exp_stem.is_empty() && img_stem == exp_stem))
 }
 
 /// Terminates a managed `soloist` daemon recorded in `paths.pid_file` and cleans up the PID file.
@@ -701,6 +771,9 @@ fn tasklist_csv_image(pid: u32) -> Option<String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_tasklist_csv_image(&stdout, pid).map(str::to_owned)
 }
@@ -1258,7 +1331,32 @@ mod tests {
             "/usr/bin/soloist --ws 127.0.0.1:0",
             "soloist"
         ));
+        assert!(matches_process_identity(
+            "",
+            "/bin/sh /tmp/nullwave/soloist_live",
+            "soloist_live"
+        ));
         assert!(!matches_process_identity("sleep", "sleep\x0010", "soloist"));
+        assert!(!matches_process_identity(
+            "tail",
+            "tail\x00-f\x00/var/log/soloist.log",
+            "soloist"
+        ));
+        assert!(!matches_process_identity(
+            "sh",
+            "sh\x00-c\x00tail -f soloist.log",
+            "soloist"
+        ));
+        assert!(!matches_process_identity(
+            "",
+            "tail -f /var/log/soloist.log",
+            "soloist"
+        ));
+        assert!(!matches_process_identity(
+            "not_soloist",
+            "/usr/bin/not_soloist",
+            "soloist"
+        ));
 
         assert_eq!(
             parse_ps_state_and_args("  S+  /usr/local/bin/soloist --ws 127.0.0.1:0"),
@@ -1281,6 +1379,11 @@ mod tests {
             None
         );
         assert!(windows_image_matches("soloist.exe", "soloist"));
+        assert!(windows_image_matches(
+            "soloist-canary.exe",
+            "soloist-canary"
+        ));
+        assert!(!windows_image_matches("not_soloist.exe", "soloist"));
         assert!(!windows_image_matches("notepad.exe", "soloist"));
     }
 

@@ -1,11 +1,15 @@
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::ValueEnum;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Interactive TUI presentation layout.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -174,48 +178,52 @@ impl std::error::Error for ConfigError {
 impl AppPaths {
     /// Resolves OS-appropriate paths, honoring `override_config` or `NULLWAVE_CONFIG`.
     pub fn resolve(override_config: Option<&Path>) -> Result<Self, ConfigError> {
-        Self::resolve_with(override_config, |k| std::env::var(k).ok())
+        let proj = ProjectDirs::from("", "", "nullwave");
+        Self::resolve_with(
+            cfg!(target_os = "macos"),
+            override_config,
+            proj.as_ref(),
+            |k| std::env::var_os(k),
+        )
     }
 
     fn resolve_with(
+        is_macos: bool,
         override_config: Option<&Path>,
-        env: impl Fn(&str) -> Option<String>,
+        proj: Option<&ProjectDirs>,
+        env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, ConfigError> {
-        let proj = ProjectDirs::from("", "", "nullwave");
-        let fallback_dir = std::env::temp_dir().join("nullwave");
-
-        let cache_dir = proj
-            .as_ref()
-            .map(|p| p.cache_dir().to_path_buf())
-            .unwrap_or_else(|| fallback_dir.join("cache"));
-        let log_file = proj
-            .as_ref()
-            .and_then(|p| p.state_dir().map(|s| s.join("soloist.log")))
-            .unwrap_or_else(|| cache_dir.join("soloist.log"));
-        let pid_file = proj
-            .as_ref()
-            .and_then(|p| p.runtime_dir().map(|r| r.join("soloist.pid")))
-            .unwrap_or_else(|| cache_dir.join("soloist.pid"));
-
         let custom_config = override_config
+            .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from)
-            .or_else(|| env("NULLWAVE_CONFIG").and_then(|v| non_empty_path(&v)));
+            .or_else(|| env("NULLWAVE_CONFIG").and_then(non_empty_os_path));
 
-        let (config_file, crates_file) = if let Some(custom) = custom_config {
+        let (config_file, crates_file, fallback_root) = if let Some(custom) = custom_config {
             let parent = custom
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
             let crates = parent.join("crates.toml");
-            (custom, crates)
+            (custom, crates, parent)
         } else {
-            let config_dir =
-                resolve_default_config_dir(cfg!(target_os = "macos"), proj.as_ref(), &env)?;
+            let config_dir = resolve_default_config_dir(is_macos, proj, &env)?;
             (
                 config_dir.join("config.toml"),
                 config_dir.join("crates.toml"),
+                config_dir,
             )
         };
+
+        let cache_dir = proj
+            .map(|p| p.cache_dir().to_path_buf())
+            .unwrap_or_else(|| fallback_root.join("cache"));
+        let log_file = proj
+            .and_then(|p| p.state_dir().map(|s| s.join("soloist.log")))
+            .unwrap_or_else(|| cache_dir.join("soloist.log"));
+        let pid_file = proj
+            .and_then(|p| p.runtime_dir().map(|r| r.join("soloist.pid")))
+            .unwrap_or_else(|| cache_dir.join("soloist.pid"));
 
         Ok(Self {
             config_file,
@@ -288,52 +296,124 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn non_empty_path(raw: &str) -> Option<PathBuf> {
-    (!raw.trim().is_empty()).then(|| PathBuf::from(raw))
+fn non_empty_os_path(raw: OsString) -> Option<PathBuf> {
+    if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
 }
 
 fn resolve_default_config_dir(
     is_macos: bool,
     proj: Option<&ProjectDirs>,
-    env: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, ConfigError> {
-    if is_macos && let Some(xdg) = env("XDG_CONFIG_HOME").and_then(|v| non_empty_path(&v)) {
+    if is_macos
+        && let Some(xdg) = env("XDG_CONFIG_HOME")
+            .and_then(non_empty_os_path)
+            .filter(|p| p.is_absolute())
+    {
         return Ok(xdg.join("nullwave"));
     }
     proj.map(|p| p.config_dir().to_path_buf())
         .ok_or(ConfigError::MissingHomeDir)
 }
 
-#[cfg(unix)]
-fn write_config_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    // Tighten permissions before writing secrets when overwriting an existing file.
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)?;
-    file.flush()
+fn open_unique_temp(parent: &Path) -> io::Result<(PathBuf, fs::File)> {
+    for _ in 0..16 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".config.{}.{}.tmp", std::process::id(), seq));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted unique temp file names",
+    ))
 }
 
-#[cfg(not(unix))]
+fn write_and_rename(
+    mut file: fs::File,
+    tmp_path: &Path,
+    target: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Guard against restrictive or unexpected umask before exposing data on disk.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.flush()?;
+    // Close the handle before renaming so Windows does not fail with sharing violation.
+    drop(file);
+    fs::rename(tmp_path, target)
+}
+
 fn write_config_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(path, bytes)
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp_path, file) = open_unique_temp(parent)?;
+    let res = write_and_rename(file, &tmp_path, path, bytes);
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            let id = TEST_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "nullwave_{label}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn missing_config_returns_sensible_defaults() {
-        let dir = std::env::temp_dir().join("nullwave_test_missing_cfg");
-        let cfg = Config::load(&dir.join("nonexistent.toml")).unwrap();
+        let dir = TempTestDir::new("missing_cfg");
+        let cfg = Config::load(&dir.path().join("nonexistent.toml")).unwrap();
         assert_eq!(cfg.soloist.device_name, "nullwave");
         assert_eq!(cfg.soloist.ws_addr, "127.0.0.1:0");
         assert!(cfg.soloist.persist_daemon);
@@ -345,9 +425,8 @@ mod tests {
 
     #[test]
     fn config_roundtrip_and_env_key_precedence() {
-        let dir = std::env::temp_dir().join("nullwave_test_roundtrip");
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("config.toml");
+        let dir = TempTestDir::new("roundtrip");
+        let path = dir.path().join("nested/config.toml");
         let mut cfg = Config::default();
         cfg.soloist.api_key = "from-file".into();
         cfg.soloist.device_name = "studio".into();
@@ -375,19 +454,16 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
-    fn save_tightens_existing_looser_permissions_to_0600() {
+    fn save_tightens_existing_looser_permissions_to_0600_without_temp_leftovers() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join("nullwave_test_tighten_perms");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        fs::write(&path, "").unwrap();
+        let dir = TempTestDir::new("tighten_perms");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "old = true\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 
         let mut cfg = Config::default();
@@ -396,7 +472,48 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let _ = fs::remove_dir_all(&dir);
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("config.toml")]);
+    }
+
+    #[test]
+    fn save_cleans_up_temp_file_when_rename_fails() {
+        let dir = TempTestDir::new("rename_fail");
+        let target_is_dir = dir.path().join("config.toml");
+        fs::create_dir_all(&target_is_dir).unwrap();
+
+        let err = Config::default().save(&target_is_dir).unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }));
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("config.toml")]);
+    }
+
+    #[test]
+    fn load_returns_parse_error_on_invalid_toml() {
+        let dir = TempTestDir::new("parse_err");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[soloist\nbroken =").unwrap();
+
+        let err = Config::load(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }));
+        assert!(err.to_string().contains("failed to parse"));
+        assert!(err.source().is_some());
+    }
+
+    #[test]
+    fn load_returns_io_error_when_target_is_directory() {
+        let dir = TempTestDir::new("io_err");
+        let err = Config::load(dir.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }));
+        assert!(err.source().is_some());
     }
 
     #[test]
@@ -415,10 +532,8 @@ mod tests {
 
     #[test]
     fn partial_and_empty_toml_use_defaults_for_omitted_fields() {
-        let dir = std::env::temp_dir().join("nullwave_test_partial_cfg");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
+        let dir = TempTestDir::new("partial_cfg");
+        let path = dir.path().join("config.toml");
         fs::write(&path, "[ui]\ndefault_view = \"sleeve\"\ntheme = \"mono\"\n").unwrap();
 
         let loaded = Config::load(&path).unwrap();
@@ -432,8 +547,6 @@ mod tests {
 
         fs::write(&path, "").unwrap();
         assert_eq!(Config::load(&path).unwrap(), Config::default());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -469,28 +582,53 @@ mod tests {
     }
 
     #[test]
-    fn nullwave_config_env_overrides_default_paths() {
-        let paths = AppPaths::resolve_with(None, |k| match k {
-            "NULLWAVE_CONFIG" => Some("/tmp/nw_env/custom.toml".into()),
-            _ => None,
+    fn override_config_beats_env_empty_override_falls_back_and_no_proj_uses_parent() {
+        let custom = PathBuf::from("/tmp/nw_cli/my.toml");
+        let paths = AppPaths::resolve_with(false, Some(&custom), None, |k| {
+            (k == "NULLWAVE_CONFIG").then(|| OsString::from("/tmp/nw_env/env.toml"))
         })
         .unwrap();
-        assert_eq!(paths.config_file, PathBuf::from("/tmp/nw_env/custom.toml"));
-        assert_eq!(paths.crates_file, PathBuf::from("/tmp/nw_env/crates.toml"));
+        assert_eq!(paths.config_file, custom);
+        assert_eq!(paths.crates_file, PathBuf::from("/tmp/nw_cli/crates.toml"));
+        assert_eq!(paths.cache_dir, PathBuf::from("/tmp/nw_cli/cache"));
+        assert_eq!(
+            paths.log_file,
+            PathBuf::from("/tmp/nw_cli/cache/soloist.log")
+        );
+        assert_eq!(
+            paths.pid_file,
+            PathBuf::from("/tmp/nw_cli/cache/soloist.pid")
+        );
+
+        let fallback = AppPaths::resolve_with(false, Some(Path::new("")), None, |k| {
+            (k == "NULLWAVE_CONFIG").then(|| OsString::from("/tmp/nw_env/env.toml"))
+        })
+        .unwrap();
+        assert_eq!(fallback.config_file, PathBuf::from("/tmp/nw_env/env.toml"));
+        assert_eq!(
+            fallback.crates_file,
+            PathBuf::from("/tmp/nw_env/crates.toml")
+        );
     }
 
     #[test]
-    fn macos_honors_xdg_config_home_when_explicitly_set() {
+    fn macos_honors_only_absolute_xdg_config_home() {
         let dir = resolve_default_config_dir(true, None, &|k| {
-            (k == "XDG_CONFIG_HOME").then(|| "/Users/alice/.config".into())
+            (k == "XDG_CONFIG_HOME").then(|| OsString::from("/Users/alice/.config"))
         })
         .unwrap();
         assert_eq!(dir, PathBuf::from("/Users/alice/.config/nullwave"));
 
+        assert!(
+            resolve_default_config_dir(true, None, &|k| {
+                (k == "XDG_CONFIG_HOME").then(|| OsString::from("relative/config"))
+            })
+            .is_err()
+        );
         assert!(resolve_default_config_dir(true, None, &|_| None).is_err());
         assert!(
             resolve_default_config_dir(false, None, &|k| {
-                (k == "XDG_CONFIG_HOME").then(|| "/home/alice/.config".into())
+                (k == "XDG_CONFIG_HOME").then(|| OsString::from("/home/alice/.config"))
             })
             .is_err()
         );

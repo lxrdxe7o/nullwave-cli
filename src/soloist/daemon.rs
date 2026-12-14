@@ -1,0 +1,910 @@
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::config::{AppPaths, Config, non_empty_parent, write_atomic};
+use crate::soloist::client::discover_ws_addr;
+
+const BUILD_LIFESPAN_DAYS: i64 = 90;
+const EXPIRY_WARN_DAYS: i64 = 14;
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const SOLOIST_EXPIRED_EXIT_CODE: i32 = 10;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 90-day build expiry evaluation for the `soloist` binary.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExpiryStatus {
+    Valid { days_remaining: i64 },
+    ExpiringSoon { days_remaining: i64 },
+    Expired { days_overdue: i64 },
+    Unknown,
+}
+
+/// Snapshot of local or managed Soloist daemon health.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonStatus {
+    pub running: bool,
+    pub ws_addr: Option<SocketAddr>,
+    pub managed_pid: Option<u32>,
+    pub expiry: ExpiryStatus,
+}
+
+/// Errors returned while validating, starting, or stopping the Soloist daemon.
+#[derive(Debug)]
+pub enum DaemonError {
+    BinaryMissing,
+    ApiKeyMissing,
+    NonLoopbackBind(String),
+    Expired(i64),
+    SpawnFailed(String),
+    ConnectTimeout(Duration),
+    Io(io::Error),
+}
+
+impl fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BinaryMissing => write!(f, "soloist binary not found in config or PATH"),
+            Self::ApiKeyMissing => {
+                write!(
+                    f,
+                    "Soloist API key missing (set SOLOIST_API_KEY or config.toml)"
+                )
+            }
+            Self::NonLoopbackBind(addr) => {
+                write!(
+                    f,
+                    "refusing to spawn local soloist on non-loopback address {addr}"
+                )
+            }
+            Self::Expired(days) => {
+                write!(
+                    f,
+                    "soloist binary expired ({days} days past 90-day build limit)"
+                )
+            }
+            Self::SpawnFailed(msg) => write!(f, "failed to start soloist daemon: {msg}"),
+            Self::ConnectTimeout(dur) => {
+                write!(
+                    f,
+                    "timed out after {}s waiting for soloist WebSocket",
+                    dur.as_secs()
+                )
+            }
+            Self::Io(err) => write!(f, "daemon I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DaemonError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for DaemonError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Returns current UTC date as whole days since `1970-01-01`.
+pub fn today_epoch_days() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0)
+}
+
+// Howard Hinnant's civil-to-days formula (days since 1970-01-01).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn is_valid_date(year: i64, month: u32, day: u32) -> bool {
+    if !(1970..=2999).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let is_leap =
+        year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
+}
+
+fn parse_build_date_days(version_output: &str) -> Option<i64> {
+    let bytes = version_output.as_bytes();
+
+    // Primary Soloist format: `... (20260817) ...`
+    for win in bytes.windows(10) {
+        if win[0] == b'(' && win[9] == b')' && win[1..9].iter().all(u8::is_ascii_digit) {
+            let s = std::str::from_utf8(&win[1..9]).ok()?;
+            let year: i64 = s[0..4].parse().ok()?;
+            let month: u32 = s[4..6].parse().ok()?;
+            let day: u32 = s[6..8].parse().ok()?;
+            if is_valid_date(year, month, day) {
+                return Some(days_from_civil(year, month, day));
+            }
+        }
+    }
+
+    // Fallback ISO date token: `YYYY-MM-DD`
+    for (idx, win) in bytes.windows(10).enumerate() {
+        if win[4] == b'-'
+            && win[7] == b'-'
+            && win[0..4].iter().all(u8::is_ascii_digit)
+            && win[5..7].iter().all(u8::is_ascii_digit)
+            && win[8..10].iter().all(u8::is_ascii_digit)
+        {
+            let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let next_ok = idx + 10 == bytes.len() || !bytes[idx + 10].is_ascii_alphanumeric();
+            if !prev_ok || !next_ok {
+                continue;
+            }
+            let s = std::str::from_utf8(win).ok()?;
+            let year: i64 = s[0..4].parse().ok()?;
+            let month: u32 = s[5..7].parse().ok()?;
+            let day: u32 = s[8..10].parse().ok()?;
+            if is_valid_date(year, month, day) {
+                return Some(days_from_civil(year, month, day));
+            }
+        }
+    }
+
+    None
+}
+
+/// Evaluates Soloist's 90-day build expiry from `soloist --version` output.
+pub fn parse_version_expiry(version_output: &str, today_days: i64) -> ExpiryStatus {
+    let Some(build_days) = parse_build_date_days(version_output) else {
+        return ExpiryStatus::Unknown;
+    };
+    let remaining = build_days + BUILD_LIFESPAN_DAYS - today_days;
+    if remaining <= 0 {
+        ExpiryStatus::Expired {
+            days_overdue: -remaining,
+        }
+    } else if remaining <= EXPIRY_WARN_DAYS {
+        ExpiryStatus::ExpiringSoon {
+            days_remaining: remaining,
+        }
+    } else {
+        ExpiryStatus::Valid {
+            days_remaining: remaining,
+        }
+    }
+}
+
+/// Invokes `binary --version` and checks whether the build has expired (90-day limit or exit code 10).
+pub fn check_binary_expiry(binary: &Path) -> ExpiryStatus {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(output) = cmd.output() else {
+        return ExpiryStatus::Unknown;
+    };
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed = parse_version_expiry(&combined, today_epoch_days());
+    if output.status.code() == Some(SOLOIST_EXPIRED_EXIT_CODE) {
+        return match parsed {
+            ExpiryStatus::Expired { .. } => parsed,
+            _ => ExpiryStatus::Expired { days_overdue: 0 },
+        };
+    }
+    parsed
+}
+
+/// Resolves the `soloist` executable from `configured` path or the process `PATH`.
+pub fn resolve_soloist_binary(configured: &str) -> Option<PathBuf> {
+    resolve_soloist_binary_with(
+        configured,
+        std::env::var_os("PATH").as_deref(),
+        cfg!(windows),
+    )
+}
+
+fn resolve_soloist_binary_with(
+    configured: &str,
+    path_env: Option<&OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        let candidate = Path::new(trimmed);
+        if candidate.is_file() {
+            return Some(candidate.to_path_buf());
+        }
+        // Do not silently fall back to PATH when the user gave an explicit path with directory separators.
+        if trimmed.contains('/') || trimmed.contains('\\') {
+            return None;
+        }
+        let mut names = vec![trimmed.to_owned()];
+        if is_windows && candidate.extension().is_none() {
+            names.insert(0, format!("{trimmed}.exe"));
+        }
+        return search_in_path(&names, path_env);
+    }
+
+    let names = if is_windows {
+        vec!["soloist.exe".to_owned(), "soloist".to_owned()]
+    } else {
+        vec!["soloist".to_owned()]
+    };
+    search_in_path(&names, path_env)
+}
+
+fn search_in_path(names: &[String], path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let path_val = path_env?;
+    for dir in std::env::split_paths(path_val) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn configured_data_dir(cfg: &Config) -> Option<&Path> {
+    let trimmed = cfg.soloist.data_dir.trim();
+    (!trimmed.is_empty()).then(|| Path::new(trimmed))
+}
+
+fn probe_local_binary_expiry(cfg: &Config) -> ExpiryStatus {
+    resolve_soloist_binary(&cfg.soloist.binary)
+        .map(|bin| check_binary_expiry(&bin))
+        .unwrap_or(ExpiryStatus::Unknown)
+}
+
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() || !text.contains(secret) {
+        text.to_owned()
+    } else {
+        text.replace(secret, "<redacted>")
+    }
+}
+
+/// Ensures a Soloist WebSocket endpoint is available, spawning a detached local daemon when needed.
+pub fn ensure_daemon_running(
+    cfg: &Config,
+    paths: &AppPaths,
+    ws_override: Option<SocketAddr>,
+) -> Result<(SocketAddr, ExpiryStatus), DaemonError> {
+    ensure_daemon_running_with(cfg, paths, ws_override, |k| std::env::var(k).ok())
+}
+
+fn ensure_daemon_running_with(
+    cfg: &Config,
+    paths: &AppPaths,
+    ws_override: Option<SocketAddr>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(SocketAddr, ExpiryStatus), DaemonError> {
+    if let Some(addr) = ws_override {
+        return Ok((addr, probe_local_binary_expiry(cfg)));
+    }
+
+    let data_dir = configured_data_dir(cfg);
+    if let Some(addr) = discover_ws_addr(data_dir) {
+        return Ok((addr, probe_local_binary_expiry(cfg)));
+    }
+
+    let ws_bind: SocketAddr = cfg
+        .soloist
+        .ws_addr
+        .trim()
+        .parse()
+        .map_err(|_| DaemonError::NonLoopbackBind(cfg.soloist.ws_addr.clone()))?;
+    if !ws_bind.ip().is_loopback() {
+        return Err(DaemonError::NonLoopbackBind(cfg.soloist.ws_addr.clone()));
+    }
+
+    if ws_bind.port() != 0
+        && TcpStream::connect_timeout(&ws_bind, Duration::from_millis(150)).is_ok()
+    {
+        return Ok((ws_bind, probe_local_binary_expiry(cfg)));
+    }
+
+    let binary = resolve_soloist_binary(&cfg.soloist.binary).ok_or(DaemonError::BinaryMissing)?;
+    let api_key = cfg
+        .resolve_api_key_with(env)
+        .ok_or(DaemonError::ApiKeyMissing)?;
+
+    let expiry = check_binary_expiry(&binary);
+    if let ExpiryStatus::Expired { days_overdue } = expiry {
+        return Err(DaemonError::Expired(days_overdue));
+    }
+
+    spawn_and_wait_daemon_with_timeout(
+        cfg,
+        paths,
+        &binary,
+        &api_key,
+        ws_bind,
+        data_dir,
+        expiry,
+        DAEMON_START_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_and_wait_daemon_with_timeout(
+    cfg: &Config,
+    paths: &AppPaths,
+    binary: &Path,
+    api_key: &str,
+    ws_bind: SocketAddr,
+    data_dir: Option<&Path>,
+    expiry: ExpiryStatus,
+    start_timeout: Duration,
+) -> Result<(SocketAddr, ExpiryStatus), DaemonError> {
+    if let Some(parent) = non_empty_parent(&paths.log_file) {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = non_empty_parent(&paths.pid_file) {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(dir) = data_dir {
+        fs::create_dir_all(dir)?;
+    }
+
+    let mut log_opts = OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let stdout_file = log_opts.open(&paths.log_file)?;
+    let stderr_file = stdout_file.try_clone()?;
+
+    let device_name = {
+        let trimmed = cfg.soloist.device_name.trim();
+        if trimmed.is_empty() {
+            "nullwave"
+        } else {
+            trimmed
+        }
+    };
+
+    let mut cmd = Command::new(binary);
+    cmd.args([
+        "--device-name",
+        device_name,
+        "--ws",
+        &ws_bind.to_string(),
+        "--api-key",
+        api_key,
+    ]);
+    if let Some(dir) = data_dir {
+        cmd.arg("--data-dir").arg(dir);
+    }
+    cmd.args(&cfg.soloist.extra_args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| DaemonError::SpawnFailed(redact_secret(&err.to_string(), api_key)))?;
+
+    write_atomic(
+        &paths.pid_file,
+        ".pid",
+        format!("{}\n", child.id()).as_bytes(),
+        true,
+    )?;
+
+    let deadline = Instant::now() + start_timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let _ = fs::remove_file(&paths.pid_file);
+            if status.code() == Some(SOLOIST_EXPIRED_EXIT_CODE) {
+                return Err(DaemonError::Expired(0));
+            }
+            return Err(DaemonError::SpawnFailed(format!(
+                "soloist exited immediately with status {status}"
+            )));
+        }
+
+        if let Some(addr) = discover_ws_addr(data_dir) {
+            return Ok((addr, expiry));
+        }
+        if ws_bind.port() != 0 && TcpStream::connect_timeout(&ws_bind, DAEMON_POLL_INTERVAL).is_ok()
+        {
+            return Ok((ws_bind, expiry));
+        }
+
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
+        thread::sleep(remaining.min(DAEMON_POLL_INTERVAL));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(&paths.pid_file);
+    Err(DaemonError::ConnectTimeout(start_timeout))
+}
+
+/// Terminates a managed `soloist` daemon recorded in `paths.pid_file` and cleans up the PID file.
+pub fn stop_managed_daemon(paths: &AppPaths) -> Result<bool, DaemonError> {
+    let raw = match fs::read_to_string(&paths.pid_file) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(DaemonError::Io(err)),
+    };
+
+    let pid = raw.trim().parse::<u32>().ok().filter(|&p| p > 0);
+    let signaled = pid.is_some_and(terminate_pid);
+
+    match fs::remove_file(&paths.pid_file) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(DaemonError::Io(err)),
+    }
+    Ok(signaled)
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.contains(&format!(",\"{pid}\","))
+}
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) -> bool {
+    if !is_pid_alive(pid) {
+        return false;
+    }
+    Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Queries live reachability, managed PID liveness, and local binary expiry without spawning.
+pub fn daemon_status(cfg: &Config, paths: &AppPaths) -> DaemonStatus {
+    let data_dir = configured_data_dir(cfg);
+    let ws_addr = discover_ws_addr(data_dir).or_else(|| {
+        let candidate: SocketAddr = cfg.soloist.ws_addr.trim().parse().ok()?;
+        (candidate.ip().is_loopback()
+            && candidate.port() != 0
+            && TcpStream::connect_timeout(&candidate, Duration::from_millis(150)).is_ok())
+        .then_some(candidate)
+    });
+    let managed_pid = fs::read_to_string(&paths.pid_file)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 0 && is_pid_alive(pid));
+    let expiry = probe_local_binary_expiry(cfg);
+
+    DaemonStatus {
+        running: ws_addr.is_some() || managed_pid.is_some(),
+        ws_addr,
+        managed_pid,
+        expiry,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tests::TempTestDir;
+    use std::error::Error;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::net::TcpListener;
+
+    fn test_paths(root: &Path) -> AppPaths {
+        AppPaths {
+            config_file: root.join("config.toml"),
+            crates_file: root.join("crates.toml"),
+            cache_dir: root.join("cache"),
+            log_file: root.join("state/soloist.log"),
+            pid_file: root.join("run/soloist.pid"),
+        }
+    }
+
+    #[test]
+    fn expiry_parser_flags_valid_expiring_soon_and_expired() {
+        let real = "soloist 1.3.7.296 build 1786989713 (20260817) (gb24005ef46) (linux/x86_64)";
+        // 2026-08-17 is 20682 days since 1970-01-01.
+        let build_days = 20_682;
+
+        assert_eq!(
+            parse_version_expiry(real, build_days + 20),
+            ExpiryStatus::Valid { days_remaining: 70 }
+        );
+        assert_eq!(
+            parse_version_expiry(real, build_days + 75),
+            ExpiryStatus::Valid { days_remaining: 15 }
+        );
+        assert_eq!(
+            parse_version_expiry(real, build_days + 76),
+            ExpiryStatus::ExpiringSoon { days_remaining: 14 }
+        );
+        assert_eq!(
+            parse_version_expiry(real, build_days + 80),
+            ExpiryStatus::ExpiringSoon { days_remaining: 10 }
+        );
+        assert_eq!(
+            parse_version_expiry(real, build_days + 89),
+            ExpiryStatus::ExpiringSoon { days_remaining: 1 }
+        );
+        assert_eq!(
+            parse_version_expiry(real, build_days + 90),
+            ExpiryStatus::Expired { days_overdue: 0 }
+        );
+        assert_eq!(
+            parse_version_expiry(real, build_days + 95),
+            ExpiryStatus::Expired { days_overdue: 5 }
+        );
+
+        let iso = "soloist 1.3.7 built 2026-08-17";
+        assert_eq!(
+            parse_version_expiry(iso, build_days + 20),
+            ExpiryStatus::Valid { days_remaining: 70 }
+        );
+        assert_eq!(
+            parse_version_expiry(iso, build_days + 80),
+            ExpiryStatus::ExpiringSoon { days_remaining: 10 }
+        );
+        assert_eq!(
+            parse_version_expiry(iso, build_days + 95),
+            ExpiryStatus::Expired { days_overdue: 5 }
+        );
+
+        assert_eq!(
+            parse_version_expiry("soloist dev", build_days),
+            ExpiryStatus::Unknown
+        );
+        assert_eq!(
+            parse_version_expiry("soloist (20261301)", build_days),
+            ExpiryStatus::Unknown
+        );
+        assert_eq!(
+            parse_version_expiry("soloist (20250229)", build_days),
+            ExpiryStatus::Unknown
+        );
+        // Leap year 2024-02-29 is valid.
+        assert_ne!(
+            parse_version_expiry("soloist (20240229)", days_from_civil(2024, 3, 1)),
+            ExpiryStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn resolve_binary_handles_explicit_paths_and_path_lookup() {
+        let dir = TempTestDir::new("resolve_bin");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let unix_bin = bin_dir.join("soloist");
+        let win_bin = bin_dir.join("soloist.exe");
+        fs::write(&unix_bin, "").unwrap();
+        fs::write(&win_bin, "").unwrap();
+
+        let path_env = std::env::join_paths([&bin_dir]).unwrap();
+        assert_eq!(
+            resolve_soloist_binary_with("", Some(path_env.as_os_str()), false),
+            Some(unix_bin.clone())
+        );
+        assert_eq!(
+            resolve_soloist_binary_with("", Some(path_env.as_os_str()), true),
+            Some(win_bin)
+        );
+        assert_eq!(
+            resolve_soloist_binary_with(&unix_bin.display().to_string(), None, false),
+            Some(unix_bin)
+        );
+        assert_eq!(
+            resolve_soloist_binary_with(
+                &dir.path().join("missing/soloist").display().to_string(),
+                Some(path_env.as_os_str()),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_soloist_binary_with("soloist", Some(path_env.as_os_str()), false),
+            Some(bin_dir.join("soloist"))
+        );
+    }
+
+    #[test]
+    fn ensure_daemon_running_rejects_non_loopback_bind_and_missing_key_or_binary() {
+        let dir = TempTestDir::new("daemon_guards");
+        let paths = test_paths(dir.path());
+        let data_dir = dir.path().join("soloist_data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.soloist.data_dir = data_dir.display().to_string();
+        cfg.soloist.ws_addr = "0.0.0.0:9090".to_owned();
+        assert!(matches!(
+            ensure_daemon_running_with(&cfg, &paths, None, |_| None),
+            Err(DaemonError::NonLoopbackBind(_))
+        ));
+
+        cfg.soloist.ws_addr = "192.168.1.50:9090".to_owned();
+        assert!(matches!(
+            ensure_daemon_running_with(&cfg, &paths, None, |_| None),
+            Err(DaemonError::NonLoopbackBind(_))
+        ));
+
+        cfg.soloist.ws_addr = "not-an-addr".to_owned();
+        assert!(matches!(
+            ensure_daemon_running_with(&cfg, &paths, None, |_| None),
+            Err(DaemonError::NonLoopbackBind(_))
+        ));
+
+        // Explicit --ws override permits non-loopback remote endpoints without local binary/key.
+        let remote: SocketAddr = "192.168.1.50:9090".parse().unwrap();
+        assert_eq!(
+            ensure_daemon_running_with(&cfg, &paths, Some(remote), |_| None)
+                .unwrap()
+                .0,
+            remote
+        );
+
+        cfg.soloist.ws_addr = "127.0.0.1:0".to_owned();
+        cfg.soloist.binary = dir.path().join("missing-soloist").display().to_string();
+        cfg.soloist.api_key = "test-secret-key".to_owned();
+        assert!(matches!(
+            ensure_daemon_running_with(&cfg, &paths, None, |_| None),
+            Err(DaemonError::BinaryMissing)
+        ));
+
+        let dummy_bin = dir.path().join("dummy-soloist");
+        fs::write(&dummy_bin, "not-executable").unwrap();
+        cfg.soloist.binary = dummy_bin.display().to_string();
+        cfg.soloist.api_key.clear();
+        assert!(matches!(
+            ensure_daemon_running_with(&cfg, &paths, None, |_| None),
+            Err(DaemonError::ApiKeyMissing)
+        ));
+    }
+
+    #[test]
+    fn ensure_daemon_running_attaches_to_discovered_endpoint_without_spawning() {
+        let dir = TempTestDir::new("daemon_attach");
+        let paths = test_paths(dir.path());
+        let data_dir = dir.path().join("soloist_data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        fs::write(data_dir.join("ws.addr"), addr.ip().to_string()).unwrap();
+        fs::write(data_dir.join("ws.port"), addr.port().to_string()).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.soloist.data_dir = data_dir.display().to_string();
+        cfg.soloist.binary = dir.path().join("missing-soloist").display().to_string();
+        cfg.soloist.api_key.clear();
+
+        let (discovered, expiry) = ensure_daemon_running(&cfg, &paths, None).unwrap();
+        assert_eq!(discovered, addr);
+        assert_eq!(expiry, ExpiryStatus::Unknown);
+
+        // Also attaches to an externally bound fixed loopback port without discovery files.
+        let fixed_dir = TempTestDir::new("daemon_attach_fixed");
+        cfg.soloist.data_dir = fixed_dir.path().display().to_string();
+        cfg.soloist.ws_addr = addr.to_string();
+        let (fixed_addr, _) = ensure_daemon_running(&cfg, &paths, None).unwrap();
+        assert_eq!(fixed_addr, addr);
+        let st = daemon_status(&cfg, &paths);
+        assert!(st.running);
+        assert_eq!(st.ws_addr, Some(addr));
+    }
+
+    #[test]
+    fn ensure_daemon_running_redacts_api_key_in_errors_and_status() {
+        let dir = TempTestDir::new("daemon_redact");
+        let paths = test_paths(dir.path());
+        let data_dir = dir.path().join("soloist_data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let secret = "super-secret-soloist-api-key-999";
+        let mut cfg = Config::default();
+        cfg.soloist.data_dir = data_dir.display().to_string();
+        cfg.soloist.api_key = secret.to_owned();
+
+        cfg.soloist.ws_addr = "0.0.0.0:9090".to_owned();
+        let err = ensure_daemon_running_with(&cfg, &paths, None, |_| None).unwrap_err();
+        assert!(!err.to_string().contains(secret));
+        assert!(!format!("{err:?}").contains(secret));
+
+        let status = daemon_status(&cfg, &paths);
+        assert!(!format!("{status:?}").contains(secret));
+
+        // Direct DaemonError formatting and source checks.
+        let io_err = DaemonError::from(io::Error::other("disk"));
+        assert!(io_err.source().is_some());
+        assert!(
+            DaemonError::ConnectTimeout(Duration::from_secs(5))
+                .to_string()
+                .contains("5s")
+        );
+        assert_eq!(
+            redact_secret("err for secret123", "secret123"),
+            "err for <redacted>"
+        );
+        let _ = OsString::new();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_expiry_exit_10_early_exit_and_stop_managed_daemon_lifecycle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempTestDir::new("unix_daemon");
+        let paths = test_paths(dir.path());
+        let data_dir = dir.path().join("soloist_data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. Script that reports an old build date -> rejected pre-spawn as Expired.
+        let expired_bin = dir.path().join("soloist_expired");
+        fs::write(&expired_bin, "#!/bin/sh\necho 'soloist 1.0 (20200101)'\n").unwrap();
+        fs::set_permissions(&expired_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.soloist.data_dir = data_dir.display().to_string();
+        cfg.soloist.binary = expired_bin.display().to_string();
+        cfg.soloist.api_key = "secret-token-xyz".to_owned();
+        assert!(matches!(
+            ensure_daemon_running_with(&cfg, &paths, None, |_| None),
+            Err(DaemonError::Expired(days)) if days > 0
+        ));
+
+        // 2. Script with no version date that exits with code 10 at runtime -> immediate Expired(0).
+        let exit10_bin = dir.path().join("soloist_exit10");
+        fs::write(&exit10_bin, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'soloist dev'; exit 0; fi\nexit 10\n").unwrap();
+        fs::set_permissions(&exit10_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.soloist.binary = exit10_bin.display().to_string();
+        assert!(matches!(
+            ensure_daemon_running_with(&cfg, &paths, None, |_| None),
+            Err(DaemonError::Expired(0))
+        ));
+        assert!(!paths.pid_file.exists());
+
+        // 3. Script that exits 1 immediately -> SpawnFailed without leaking api_key.
+        let fail_bin = dir.path().join("soloist_fail");
+        fs::write(&fail_bin, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.soloist.binary = fail_bin.display().to_string();
+        let err = ensure_daemon_running_with(&cfg, &paths, None, |_| None).unwrap_err();
+        assert!(matches!(err, DaemonError::SpawnFailed(_)));
+        assert!(!err.to_string().contains("secret-token-xyz"));
+
+        // 4. Live managed child process -> daemon_status sees PID, stop_managed_daemon terminates & removes PID file.
+        let mut sleeper = Command::new("sh")
+            .args(["-c", "trap 'exit 0' TERM; while true; do sleep 1; done"])
+            .spawn()
+            .unwrap();
+        fs::create_dir_all(paths.pid_file.parent().unwrap()).unwrap();
+        fs::write(&paths.pid_file, format!("{}\n", sleeper.id())).unwrap();
+
+        let st = daemon_status(&cfg, &paths);
+        assert!(st.running);
+        assert_eq!(st.managed_pid, Some(sleeper.id()));
+
+        assert!(stop_managed_daemon(&paths).unwrap());
+        let _ = sleeper.wait();
+        assert!(!paths.pid_file.exists());
+        assert!(!stop_managed_daemon(&paths).unwrap());
+
+        // 5. Detached spawn timeout cleans up child and PID file, and log file is 0600.
+        let slow_bin = dir.path().join("soloist_slow");
+        fs::write(
+            &slow_bin,
+            "#!/bin/sh\necho 'soloist 1.3.7 (20990101)'\nsleep 10\n",
+        )
+        .unwrap();
+        fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.soloist.binary = slow_bin.display().to_string();
+        let timeout_err = spawn_and_wait_daemon_with_timeout(
+            &cfg,
+            &paths,
+            &slow_bin,
+            "secret-token-xyz",
+            "127.0.0.1:0".parse().unwrap(),
+            Some(&data_dir),
+            ExpiryStatus::Valid { days_remaining: 90 },
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(matches!(timeout_err, DaemonError::ConnectTimeout(_)));
+        assert!(!paths.pid_file.exists());
+        let log_mode = fs::metadata(&paths.log_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(log_mode, 0o600);
+    }
+}

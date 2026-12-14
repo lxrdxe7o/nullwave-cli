@@ -1,3 +1,6 @@
+pub mod client;
+pub mod daemon;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -466,7 +469,6 @@ pub struct VolumeState {
 pub struct PlaybackOptions {
     #[serde(deserialize_with = "null_as_default")]
     pub shuffle: bool,
-    #[serde(deserialize_with = "null_as_default")]
     pub repeat: RepeatMode,
 }
 
@@ -484,7 +486,6 @@ pub struct PlaybackContext {
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackState {
-    #[serde(deserialize_with = "null_as_default")]
     pub status: PlaybackStatus,
     pub item: Option<EntityEnvelope>,
     pub context: Option<PlaybackContext>,
@@ -506,7 +507,6 @@ pub struct PlaybackState {
 pub struct QueueEntry {
     #[serde(deserialize_with = "null_as_default")]
     pub uid: String,
-    #[serde(deserialize_with = "null_as_default")]
     pub source: QueueSource,
     #[serde(deserialize_with = "null_as_default")]
     pub item: EntityEnvelope,
@@ -566,7 +566,6 @@ struct RawTrackChanged {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RawPlaybackChanged {
-    #[serde(deserialize_with = "null_as_default")]
     status: PlaybackStatus,
     position: Option<PositionState>,
 }

@@ -99,15 +99,17 @@ fn ws_worker_reconnects_after_daemon_restarts_on_new_dynamic_port() {
         Some(&serde_json::json!({"type":"command","command":"get_queue","limit":80}))
     );
 
-    // Simulate daemon crash/restart onto a brand new ephemeral port.
+    // Start Mock #2 while Mock #1 still holds `addr1` so the OS guarantees a distinct port.
+    let server2 = MockSoloistServer::start(vec![playback_state_json("Second Song")]);
+    let addr2 = server2.addr();
+    assert_ne!(addr1, addr2);
+
+    // Simulate daemon crash/restart onto the new ephemeral port.
     server1.shutdown();
     recv_until(&ev_rx, Duration::from_secs(3), |ev| {
         matches!(ev, WsWorkerEvent::Disconnected(_))
     });
 
-    let server2 = MockSoloistServer::start(vec![playback_state_json("Second Song")]);
-    let addr2 = server2.addr();
-    assert_ne!(addr1, addr2);
     server2.write_discovery_files(dir.path());
 
     recv_until(

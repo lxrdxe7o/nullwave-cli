@@ -250,6 +250,12 @@ fn resolve_soloist_binary_with(
     let trimmed = configured.trim();
     if !trimmed.is_empty() {
         let candidate = Path::new(trimmed);
+        if is_windows && candidate.extension().is_none() && !trimmed.ends_with(['/', '\\']) {
+            let exe_candidate = candidate.with_extension("exe");
+            if exe_candidate.is_file() {
+                return Some(exe_candidate);
+            }
+        }
         if candidate.is_file() {
             return Some(candidate.to_path_buf());
         }
@@ -395,6 +401,11 @@ fn spawn_and_wait_daemon_with_timeout(
         log_opts.mode(0o600);
     }
     let stdout_file = log_opts.open(&paths.log_file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        stdout_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     let stderr_file = stdout_file.try_clone()?;
 
     let device_name = {
@@ -438,12 +449,23 @@ fn spawn_and_wait_daemon_with_timeout(
         .spawn()
         .map_err(|err| DaemonError::SpawnFailed(redact_secret(&err.to_string(), api_key)))?;
 
-    write_atomic(
+    let exe_name = binary
+        .file_stem()
+        .or_else(|| binary.file_name())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("soloist");
+    if let Err(err) = write_atomic(
         &paths.pid_file,
         ".pid",
-        format!("{}\n", child.id()).as_bytes(),
+        format!("{}\n{exe_name}\n", child.id()).as_bytes(),
         true,
-    )?;
+    ) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(DaemonError::Io(err));
+    }
 
     let deadline = Instant::now() + start_timeout;
     loop {
@@ -458,10 +480,12 @@ fn spawn_and_wait_daemon_with_timeout(
         }
 
         if let Some(addr) = discover_ws_addr(data_dir) {
+            reap_detached_child(child);
             return Ok((addr, expiry));
         }
         if ws_bind.port() != 0 && TcpStream::connect_timeout(&ws_bind, DAEMON_POLL_INTERVAL).is_ok()
         {
+            reap_detached_child(child);
             return Ok((ws_bind, expiry));
         }
 
@@ -480,14 +504,101 @@ fn spawn_and_wait_daemon_with_timeout(
     Err(DaemonError::ConnectTimeout(start_timeout))
 }
 
+fn reap_detached_child(mut child: std::process::Child) {
+    #[cfg(unix)]
+    {
+        // Reap the detached child asynchronously so it never lingers as a zombie while nullwave stays open.
+        let _ = thread::Builder::new()
+            .name("soloist-reaper".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    {
+        drop(child);
+    }
+}
+
+fn parse_pid_line(raw: &str) -> Option<(u32, String)> {
+    let mut lines = raw.lines();
+    let pid: u32 = lines.next()?.trim().parse().ok()?;
+    if pid <= 1 {
+        return None;
+    }
+    #[cfg(unix)]
+    if pid > i32::MAX as u32 {
+        return None;
+    }
+    let expected = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("soloist")
+        .to_owned();
+    Some((pid, expected))
+}
+
+#[cfg(any(unix, test))]
+fn proc_stat_state(stat: &str) -> Option<char> {
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+#[cfg(any(unix, test))]
+fn matches_process_identity(comm: &str, cmdline: &str, expected: &str) -> bool {
+    let expected_lower = expected.to_ascii_lowercase();
+    let comm_lower = comm.to_ascii_lowercase();
+    let cmdline_norm = cmdline.replace('\0', " ").to_ascii_lowercase();
+    let matches_target = |needle: &str| {
+        !needle.is_empty() && (comm_lower.contains(needle) || cmdline_norm.contains(needle))
+    };
+    matches_target(&expected_lower) || matches_target("soloist")
+}
+
+#[cfg(any(unix, test))]
+fn parse_ps_state_and_args(output: &str) -> Option<(char, &str)> {
+    let trimmed = output.trim_start();
+    let state = trimmed.chars().next()?;
+    let after_state = trimmed.split_once(char::is_whitespace)?.1.trim_start();
+    Some((state, after_state))
+}
+
+#[cfg(any(windows, test))]
+fn parse_tasklist_csv_image(stdout: &str, pid: u32) -> Option<&str> {
+    let pid_str = pid.to_string();
+    for line in stdout.lines() {
+        let mut cols = line.split("\",\"");
+        let (Some(raw_image), Some(raw_pid)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let image = raw_image.trim_start_matches('"');
+        let col_pid = raw_pid.trim_end_matches('"');
+        if col_pid == pid_str {
+            return Some(image);
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn windows_image_matches(image: &str, expected: &str) -> bool {
+    let norm = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+    };
+    let img_stem = norm(image);
+    let exp_stem = norm(expected);
+    (!exp_stem.is_empty() && img_stem.contains(&exp_stem)) || img_stem.contains("soloist")
+}
+
 /// Terminates a managed `soloist` daemon recorded in `paths.pid_file` and cleans up the PID file.
 pub fn stop_managed_daemon(paths: &AppPaths) -> Result<bool, DaemonError> {
-    stop_managed_daemon_with(paths, is_pid_running, terminate_pid)
+    stop_managed_daemon_with(paths, is_managed_pid_running, terminate_pid)
 }
 
 fn stop_managed_daemon_with(
     paths: &AppPaths,
-    is_running: impl Fn(u32) -> bool,
+    is_running: impl Fn(u32, &str) -> bool,
     terminate: impl Fn(u32) -> bool,
 ) -> Result<bool, DaemonError> {
     let raw = match fs::read_to_string(&paths.pid_file) {
@@ -496,12 +607,12 @@ fn stop_managed_daemon_with(
         Err(err) => return Err(DaemonError::Io(err)),
     };
 
-    let pid = raw.trim().parse::<u32>().ok().filter(|&p| p > 0);
-    let signaled = match pid {
-        Some(pid) if is_running(pid) => {
+    let parsed = parse_pid_line(&raw);
+    let signaled = match parsed {
+        Some((pid, ref expected)) if is_running(pid, expected) => {
             if terminate(pid) {
                 true
-            } else if is_running(pid) {
+            } else if is_running(pid, expected) {
                 return Err(DaemonError::Io(io::Error::other(format!(
                     "failed to terminate managed soloist process {pid}"
                 ))));
@@ -521,7 +632,15 @@ fn stop_managed_daemon_with(
 }
 
 #[cfg(unix)]
+fn is_valid_unix_pid(pid: u32) -> bool {
+    pid > 1 && pid <= i32::MAX as u32
+}
+
+#[cfg(unix)]
 fn is_pid_running(pid: u32) -> bool {
+    if !is_valid_unix_pid(pid) {
+        return false;
+    }
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdin(Stdio::null())
@@ -531,24 +650,74 @@ fn is_pid_running(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-#[cfg(windows)]
-fn is_pid_running(pid: u32) -> bool {
-    use std::os::windows::process::CommandExt;
-    let Ok(output) = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+#[cfg(unix)]
+fn is_managed_pid_running(pid: u32, expected_exe: &str) -> bool {
+    if !is_pid_running(pid) {
+        return false;
+    }
+
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    if proc_dir.exists() {
+        if let Ok(stat) = fs::read_to_string(proc_dir.join("stat"))
+            && matches!(proc_stat_state(&stat), Some('Z' | 'X'))
+        {
+            return false;
+        }
+        let comm = fs::read_to_string(proc_dir.join("comm")).unwrap_or_default();
+        let cmdline = fs::read(proc_dir.join("cmdline"))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        if !comm.trim().is_empty() || !cmdline.trim().is_empty() {
+            return matches_process_identity(&comm, &cmdline, expected_exe);
+        }
+    }
+
+    let Ok(output) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "state=,args="])
         .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
         return false;
     };
+    if !output.status.success() {
+        return false;
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.contains(&format!(",\"{pid}\","))
+    let Some((state, args)) = parse_ps_state_and_args(&stdout) else {
+        return false;
+    };
+    if matches!(state, 'Z' | 'X') {
+        return false;
+    }
+    matches_process_identity("", args, expected_exe)
+}
+
+#[cfg(windows)]
+fn tasklist_csv_image(pid: u32) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_tasklist_csv_image(&stdout, pid).map(str::to_owned)
+}
+
+#[cfg(windows)]
+fn is_pid_running(pid: u32) -> bool {
+    tasklist_csv_image(pid).is_some()
+}
+
+#[cfg(windows)]
+fn is_managed_pid_running(pid: u32, expected_exe: &str) -> bool {
+    tasklist_csv_image(pid).is_some_and(|image| windows_image_matches(&image, expected_exe))
 }
 
 #[cfg(unix)]
 fn terminate_pid(pid: u32) -> bool {
-    if !is_pid_running(pid) {
+    if !is_valid_unix_pid(pid) || !is_pid_running(pid) {
         return false;
     }
     Command::new("kill")
@@ -624,8 +793,9 @@ pub fn daemon_status(cfg: &Config, paths: &AppPaths) -> DaemonStatus {
     });
     let managed_pid = fs::read_to_string(&paths.pid_file)
         .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .filter(|&pid| pid > 0 && is_pid_running(pid));
+        .and_then(|raw| parse_pid_line(&raw))
+        .filter(|(pid, expected)| is_managed_pid_running(*pid, expected))
+        .map(|(pid, _)| pid);
     let expiry = probe_local_binary_expiry(cfg);
 
     DaemonStatus {
@@ -757,6 +927,40 @@ mod tests {
         assert_eq!(
             resolve_soloist_binary_with("soloist", Some(path_env.as_os_str()), false),
             Some(bin_dir.join("soloist"))
+        );
+        // Explicit path with directory separators probes `.exe` on Windows when no extension is present.
+        assert_eq!(
+            resolve_soloist_binary_with(&bin_dir.join("soloist").display().to_string(), None, true),
+            Some(bin_dir.join("soloist.exe"))
+        );
+        assert_eq!(
+            resolve_soloist_binary_with("soloist", Some(path_env.as_os_str()), true),
+            Some(bin_dir.join("soloist.exe"))
+        );
+        assert_eq!(
+            resolve_soloist_binary_with(
+                &bin_dir.join("soloist.exe").display().to_string(),
+                None,
+                true
+            ),
+            Some(bin_dir.join("soloist.exe"))
+        );
+        assert_eq!(
+            resolve_soloist_binary_with(&format!("{}/", bin_dir.display()), None, true),
+            None
+        );
+
+        let win_only_dir = dir.path().join("win_only");
+        fs::create_dir_all(&win_only_dir).unwrap();
+        let win_only_bin = win_only_dir.join("soloist.exe");
+        fs::write(&win_only_bin, "").unwrap();
+        assert_eq!(
+            resolve_soloist_binary_with(
+                &win_only_dir.join("soloist").display().to_string(),
+                None,
+                true
+            ),
+            Some(win_only_bin)
         );
     }
 
@@ -926,9 +1130,16 @@ mod tests {
         assert!(!err.to_string().contains("secret-token-xyz"));
 
         // 4. Live managed child process -> daemon_status sees PID, stop_managed_daemon terminates & removes PID file.
-        let mut sleeper = Command::new("sleep").arg("10").spawn().unwrap();
+        let live_bin = dir.path().join("soloist_live");
+        fs::write(
+            &live_bin,
+            "#!/bin/sh\ntrap 'kill $! 2>/dev/null; exit 0' TERM\nsleep 10 &\nwait\n",
+        )
+        .unwrap();
+        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut sleeper = Command::new(&live_bin).spawn().unwrap();
         fs::create_dir_all(paths.pid_file.parent().unwrap()).unwrap();
-        fs::write(&paths.pid_file, format!("{}\n", sleeper.id())).unwrap();
+        fs::write(&paths.pid_file, format!("{}\nsoloist_live\n", sleeper.id())).unwrap();
 
         let st = daemon_status(&cfg, &paths);
         assert!(st.running);
@@ -939,11 +1150,15 @@ mod tests {
         assert!(!paths.pid_file.exists());
         assert!(!stop_managed_daemon(&paths).unwrap());
 
-        // 5. Detached spawn timeout cleans up child and PID file, and log file is 0600.
+        // 5. Detached spawn timeout cleans up child and PID file, and tightens pre-existing log file to 0600.
+        fs::create_dir_all(paths.log_file.parent().unwrap()).unwrap();
+        fs::write(&paths.log_file, "preexisting\n").unwrap();
+        fs::set_permissions(&paths.log_file, fs::Permissions::from_mode(0o644)).unwrap();
+
         let slow_bin = dir.path().join("soloist_slow");
         fs::write(
             &slow_bin,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'soloist 1.3.7 (20990101)'; exit 0; fi\nexec sleep 10\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'soloist 1.3.7 (20990101)'; exit 0; fi\nsleep 1\n",
         )
         .unwrap();
         fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -975,6 +1190,98 @@ mod tests {
         assert_eq!(stale_status.managed_pid, None);
         assert!(!stop_managed_daemon(&paths).unwrap());
         assert!(!paths.pid_file.exists());
+
+        // 7. u32::MAX (kill(-1) hazard) and unrelated live process must never be signaled.
+        fs::write(&paths.pid_file, "4294967295\nsoloist\n").unwrap();
+        assert!(!daemon_status(&cfg, &paths).running);
+        assert!(!stop_managed_daemon(&paths).unwrap());
+        assert!(!paths.pid_file.exists());
+
+        let mut unrelated = Command::new("sleep").arg("10").spawn().unwrap();
+        fs::write(&paths.pid_file, format!("{}\nsoloist\n", unrelated.id())).unwrap();
+        let unrelated_st = daemon_status(&cfg, &paths);
+        assert!(!unrelated_st.running);
+        assert_eq!(unrelated_st.managed_pid, None);
+        assert!(!stop_managed_daemon(&paths).unwrap());
+        assert!(!paths.pid_file.exists());
+        assert!(unrelated.try_wait().unwrap().is_none());
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+
+        // 8. Un-reaped zombie child ('Z') is rejected by identity checks and reaped by `reap_detached_child`.
+        let zombie = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let zombie_pid = zombie.id();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            let proc_stat = PathBuf::from(format!("/proc/{zombie_pid}/stat"));
+            if let Ok(stat) = fs::read_to_string(&proc_stat) {
+                if proc_stat_state(&stat) == Some('Z') {
+                    break;
+                }
+            } else if let Ok(out) = Command::new("ps")
+                .args(["-p", &zombie_pid.to_string(), "-o", "state="])
+                .output()
+                && String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!is_managed_pid_running(zombie_pid, "sh"));
+        reap_detached_child(zombie);
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < reap_deadline && is_pid_running(zombie_pid) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!is_pid_running(zombie_pid));
+    }
+
+    #[test]
+    fn pid_parsing_and_process_identity_helpers_reject_overflow_zombies_and_mismatches() {
+        assert_eq!(parse_pid_line("0\nsoloist"), None);
+        assert_eq!(parse_pid_line("1\nsoloist"), None);
+        #[cfg(unix)]
+        {
+            assert_eq!(parse_pid_line("4294967295\nsoloist"), None);
+            assert_eq!(parse_pid_line("2147483648\nsoloist"), None);
+        }
+        assert_eq!(parse_pid_line("1234\n"), Some((1234, "soloist".to_owned())));
+        assert_eq!(
+            parse_pid_line("1234\nsoloist-canary\n"),
+            Some((1234, "soloist-canary".to_owned()))
+        );
+
+        assert_eq!(proc_stat_state("1234 (soloist) S 1 1234"), Some('S'));
+        assert_eq!(proc_stat_state("1234 (my ) proc) Z 1 1234"), Some('Z'));
+        assert!(matches_process_identity(
+            "soloist",
+            "/usr/bin/soloist --ws 127.0.0.1:0",
+            "soloist"
+        ));
+        assert!(!matches_process_identity("sleep", "sleep\x0010", "soloist"));
+
+        assert_eq!(
+            parse_ps_state_and_args("  S+  /usr/local/bin/soloist --ws 127.0.0.1:0"),
+            Some(('S', "/usr/local/bin/soloist --ws 127.0.0.1:0"))
+        );
+        assert_eq!(
+            parse_ps_state_and_args("Z    <defunct>"),
+            Some(('Z', "<defunct>"))
+        );
+
+        let csv =
+            "\r\nINFO: No tasks\r\n\"soloist.exe\",\"4242\",\"Console\",\"1\",\"12,000 K\"\r\n";
+        assert_eq!(parse_tasklist_csv_image(csv, 4242), Some("soloist.exe"));
+        assert_eq!(parse_tasklist_csv_image(csv, 9999), None);
+        assert_eq!(
+            parse_tasklist_csv_image(
+                "INFO: No tasks are running which match the specified criteria.\r\n",
+                4242
+            ),
+            None
+        );
+        assert!(windows_image_matches("soloist.exe", "soloist"));
+        assert!(!windows_image_matches("notepad.exe", "soloist"));
     }
 
     #[test]
@@ -994,11 +1301,11 @@ mod tests {
         assert!(!paths.pid_file.exists());
 
         // Stale PID -> terminate is not called, PID file removed, Ok(false).
-        fs::write(&paths.pid_file, "4242\n").unwrap();
+        fs::write(&paths.pid_file, "4242\nsoloist\n").unwrap();
         let term_called = Cell::new(false);
         let stopped = stop_managed_daemon_with(
             &paths,
-            |_| false,
+            |_, _| false,
             |_| {
                 term_called.set(true);
                 true
@@ -1010,14 +1317,16 @@ mod tests {
         assert!(!paths.pid_file.exists());
 
         // Live PID where termination succeeds -> PID file removed, Ok(true).
-        fs::write(&paths.pid_file, "5252\n").unwrap();
-        let stopped = stop_managed_daemon_with(&paths, |p| p == 5252, |p| p == 5252).unwrap();
+        fs::write(&paths.pid_file, "5252\nsoloist\n").unwrap();
+        let stopped =
+            stop_managed_daemon_with(&paths, |p, e| p == 5252 && e == "soloist", |p| p == 5252)
+                .unwrap();
         assert!(stopped);
         assert!(!paths.pid_file.exists());
 
         // Live PID where termination fails while process remains alive -> Err and PID file kept!
-        fs::write(&paths.pid_file, "6262\n").unwrap();
-        let err = stop_managed_daemon_with(&paths, |p| p == 6262, |_| false).unwrap_err();
+        fs::write(&paths.pid_file, "6262\nsoloist\n").unwrap();
+        let err = stop_managed_daemon_with(&paths, |p, _| p == 6262, |_| false).unwrap_err();
         assert!(matches!(err, DaemonError::Io(_)));
         assert!(paths.pid_file.exists());
 
@@ -1025,7 +1334,7 @@ mod tests {
         let checks = Cell::new(0);
         let stopped = stop_managed_daemon_with(
             &paths,
-            |_| {
+            |_, _| {
                 let n = checks.get();
                 checks.set(n + 1);
                 n == 0

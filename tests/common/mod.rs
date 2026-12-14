@@ -211,15 +211,15 @@ fn handle_client(
         return;
     }
 
+    let (tx, rx): (Sender<Message>, Receiver<Message>) = mpsc::channel();
+    if let Ok(mut clients) = outbound_clients.lock() {
+        clients.push(tx);
+    }
+
     for event in initial_events {
         if ws.send(Message::text(event.clone())).is_err() {
             return;
         }
-    }
-
-    let (tx, rx): (Sender<Message>, Receiver<Message>) = mpsc::channel();
-    if let Ok(mut clients) = outbound_clients.lock() {
-        clients.push(tx);
     }
 
     drive_client_loop(&mut ws, &rx, shutdown, commands);

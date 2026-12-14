@@ -192,7 +192,7 @@ impl SoloistClient {
     pub fn recv(&mut self) -> Result<SoloistEvent, ClientError> {
         self.set_read_timeout(None)?;
         loop {
-            if let ReadStep::Event(ev) = self.read_next_event()? {
+            if let ReadStep::Event(ev) = read_ws_step(&mut self.ws, true)? {
                 return Ok(*ev);
             }
         }
@@ -204,18 +204,24 @@ impl SoloistClient {
             return self.recv_nonblocking();
         }
 
+        // Apply `dur` directly on the first attempt so steady polling hits the cached timeout.
+        self.set_read_timeout(Some(dur))?;
         let deadline = Instant::now() + dur;
+        let mut first = true;
         loop {
-            let Some(remaining) = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-            else {
-                return Ok(None);
-            };
-            self.set_read_timeout(Some(remaining))?;
-            match self.read_next_event()? {
+            if !first {
+                let Some(remaining) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Ok(None);
+                };
+                self.set_read_timeout(Some(remaining))?;
+            }
+            first = false;
+            match read_ws_step(&mut self.ws, true)? {
                 ReadStep::Event(ev) => return Ok(Some(*ev)),
-                ReadStep::Continue => continue,
+                ReadStep::Continue => {}
                 ReadStep::TimedOut => return Ok(None),
             }
         }
@@ -224,7 +230,7 @@ impl SoloistClient {
     fn recv_nonblocking(&mut self) -> Result<Option<SoloistEvent>, ClientError> {
         self.ws.get_mut().set_nonblocking(true)?;
         let res = loop {
-            match self.read_next_event() {
+            match read_ws_step(&mut self.ws, false) {
                 Ok(ReadStep::Event(ev)) => break Ok(Some(*ev)),
                 Ok(ReadStep::Continue) => continue,
                 Ok(ReadStep::TimedOut) => break Ok(None),
@@ -251,38 +257,49 @@ impl SoloistClient {
         Ok(())
     }
 
-    fn read_next_event(&mut self) -> Result<ReadStep, ClientError> {
-        match self.ws.read() {
-            Ok(Message::Text(txt)) => {
-                if txt.trim().is_empty() {
-                    return Ok(ReadStep::Continue);
-                }
-                Ok(ReadStep::Event(Box::new(SoloistEvent::from_json(
-                    txt.as_str(),
-                )?)))
-            }
-            Ok(Message::Ping(_)) => {
-                // Tungstenite queues the RFC 6455 Pong automatically; flush promptly so peers do not wait.
-                match self.ws.flush() {
-                    Ok(()) => {}
-                    Err(tungstenite::Error::Io(ref err)) if is_would_block(err) => {}
-                    Err(err) => return Err(map_ws_err(err)),
-                }
-                Ok(ReadStep::Continue)
-            }
-            Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => Ok(ReadStep::Continue),
-            Ok(Message::Close(_)) => {
-                let _ = self.ws.flush();
-                Err(ClientError::Closed)
-            }
-            Err(tungstenite::Error::Io(ref err)) if is_would_block(err) => Ok(ReadStep::TimedOut),
-            Err(err) => Err(map_ws_err(err)),
-        }
-    }
-
     fn close_gracefully(&mut self) {
         let _ = self.ws.close(None);
         let _ = self.ws.flush();
+    }
+}
+
+fn read_ws_step<S: io::Read + io::Write>(
+    ws: &mut WebSocket<S>,
+    flush_pong: bool,
+) -> Result<ReadStep, ClientError> {
+    match ws.read() {
+        Ok(Message::Text(txt)) => {
+            if txt.trim().is_empty() {
+                return Ok(ReadStep::Continue);
+            }
+            Ok(ReadStep::Event(Box::new(SoloistEvent::from_json(
+                txt.as_str(),
+            )?)))
+        }
+        Ok(Message::Ping(_)) => {
+            // Tungstenite queues the RFC 6455 Pong automatically; flush promptly when blocking.
+            if flush_pong {
+                match ws.flush() {
+                    Ok(()) => {}
+                    Err(tungstenite::Error::Io(ref err))
+                        if is_would_block(err) || err.kind() == ErrorKind::Interrupted => {}
+                    Err(err) => return Err(map_ws_err(err)),
+                }
+            }
+            Ok(ReadStep::Continue)
+        }
+        Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => Ok(ReadStep::Continue),
+        Ok(Message::Close(_)) => {
+            if flush_pong {
+                let _ = ws.flush();
+            }
+            Err(ClientError::Closed)
+        }
+        Err(tungstenite::Error::Io(ref err)) if err.kind() == ErrorKind::Interrupted => {
+            Ok(ReadStep::Continue)
+        }
+        Err(tungstenite::Error::Io(ref err)) if is_would_block(err) => Ok(ReadStep::TimedOut),
+        Err(err) => Err(map_ws_err(err)),
     }
 }
 
@@ -631,5 +648,98 @@ mod tests {
                 .err()
                 .expect("port 0 should fail");
         assert!(matches!(connect_err, ClientError::InvalidEndpoint(_)));
+    }
+
+    #[test]
+    fn read_ws_step_retries_on_interrupted_and_skips_flush_when_nonblocking() {
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use tungstenite::protocol::Role;
+
+        struct MockStream {
+            chunks: VecDeque<io::Result<Vec<u8>>>,
+            written: Vec<u8>,
+            interrupt_flushes: usize,
+        }
+
+        impl Read for MockStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.chunks.pop_front() {
+                    Some(Ok(data)) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Err(io::Error::new(ErrorKind::WouldBlock, "empty")),
+                }
+            }
+        }
+
+        impl Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.interrupt_flushes > 0 {
+                    self.interrupt_flushes -= 1;
+                    return Err(io::Error::new(ErrorKind::Interrupted, "EINTR flush"));
+                }
+                Ok(())
+            }
+        }
+
+        fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+            assert!(payload.len() < 126);
+            let mut out = Vec::with_capacity(2 + payload.len());
+            out.push(0x80 | opcode);
+            out.push(payload.len() as u8);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let ping = server_frame(0x9, b"hi");
+        let text = server_frame(0x1, br#"{"type":"auth_state","logged_in":true}"#);
+        let stream = MockStream {
+            chunks: VecDeque::from([
+                Err(io::Error::new(ErrorKind::Interrupted, "EINTR")),
+                Ok(ping.clone()),
+                Ok(text),
+            ]),
+            written: Vec::new(),
+            interrupt_flushes: 0,
+        };
+
+        let mut ws = WebSocket::from_raw_socket(stream, Role::Client, None);
+        assert!(matches!(
+            read_ws_step(&mut ws, false).unwrap(),
+            ReadStep::Continue
+        ));
+        assert!(matches!(
+            read_ws_step(&mut ws, false).unwrap(),
+            ReadStep::Continue
+        ));
+        // Non-blocking read should queue the Pong without eagerly flushing into the socket.
+        assert!(ws.get_ref().written.is_empty());
+
+        match read_ws_step(&mut ws, false).unwrap() {
+            ReadStep::Event(ev) => assert_eq!(*ev, SoloistEvent::AuthState { logged_in: true }),
+            _ => panic!("expected AuthState event after EINTR and Ping"),
+        }
+
+        // Blocking read flushes the queued Pong and treats EINTR during flush as non-fatal.
+        let blocking_stream = MockStream {
+            chunks: VecDeque::from([Ok(ping)]),
+            written: Vec::new(),
+            interrupt_flushes: 1,
+        };
+        let mut blocking_ws = WebSocket::from_raw_socket(blocking_stream, Role::Client, None);
+        assert!(matches!(
+            read_ws_step(&mut blocking_ws, true).unwrap(),
+            ReadStep::Continue
+        ));
+        assert!(!blocking_ws.get_ref().written.is_empty());
     }
 }

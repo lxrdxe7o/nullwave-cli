@@ -102,6 +102,7 @@ pub struct AppState {
     pub toast: Option<ToastMessage>,
     pub modal: ModalState,
     pub pending_queue_steps: usize,
+    pub started_at: Instant,
     pub view_fade_active: bool,
     view_fade_until: Option<Instant>,
 }
@@ -138,6 +139,7 @@ impl AppState {
             toast: None,
             modal: ModalState::None,
             pending_queue_steps: 0,
+            started_at: now,
             view_fade_active: false,
             view_fade_until: None,
         }

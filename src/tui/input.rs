@@ -1,9 +1,11 @@
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::config::{ThemeMode, ViewMode};
-use crate::crates_store::{CrateEntry, EntityKind, parse_spotify_uri};
+use crate::crates_store::{
+    CrateEntry, EntityKind, LiveBookmarkMeta, build_live_crate_entry, parse_spotify_uri,
+};
 use crate::soloist::SoloistCommand;
 use crate::tui::state::{ActivePanel, AppState, ModalState};
 
@@ -27,8 +29,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, now: Instant) -> Vec<UiAc
         return Vec::new();
     }
 
-    let is_ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'));
+    let is_ctrl_c = is_ctrl_char(&key, 'c');
 
     match state.modal {
         ModalState::None => {
@@ -49,10 +50,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, now: Instant) -> Vec<UiAc
 }
 
 fn handle_normal_key(state: &mut AppState, key: KeyEvent, now: Instant) -> Vec<UiAction> {
-    if key
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-    {
+    if is_disallowed_command_key(&key) {
         return Vec::new();
     }
 
@@ -124,7 +122,7 @@ fn handle_normal_key(state: &mut AppState, key: KeyEvent, now: Instant) -> Vec<U
             if len == 0 {
                 state.selected_index = 0;
             } else {
-                state.selected_index = (state.selected_index + 1).min(len - 1);
+                state.selected_index = state.selected_index.saturating_add(1).min(len - 1);
             }
             Vec::new()
         }
@@ -220,25 +218,33 @@ fn handle_modal_key(
     match modal {
         ModalState::None => Vec::new(),
         ModalState::Help => {
-            if !matches!(
-                key.code,
-                KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
-            ) {
+            if is_disallowed_command_key(&key)
+                || !matches!(
+                    key.code,
+                    KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+                )
+            {
                 state.modal = ModalState::Help;
             }
             Vec::new()
         }
-        ModalState::QuitConfirm => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter | KeyCode::Char('Q') => {
-                vec![UiAction::Quit { stop_daemon: true }]
-            }
-            KeyCode::Char('q') => vec![UiAction::Quit { stop_daemon: false }],
-            KeyCode::Char('n') | KeyCode::Char('N') => Vec::new(),
-            _ => {
+        ModalState::QuitConfirm => {
+            if is_disallowed_command_key(&key) {
                 state.modal = ModalState::QuitConfirm;
-                Vec::new()
+                return Vec::new();
             }
-        },
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter | KeyCode::Char('Q') => {
+                    vec![UiAction::Quit { stop_daemon: true }]
+                }
+                KeyCode::Char('q') => vec![UiAction::Quit { stop_daemon: false }],
+                KeyCode::Char('n') | KeyCode::Char('N') => Vec::new(),
+                _ => {
+                    state.modal = ModalState::QuitConfirm;
+                    Vec::new()
+                }
+            }
+        }
         ModalState::Paste {
             mut input,
             mut error,
@@ -277,7 +283,7 @@ fn handle_modal_key(
                     input.pop();
                     error = None;
                 }
-                KeyCode::Char(ch) if !has_ctrl_or_alt(&key) => {
+                KeyCode::Char(ch) if is_plain_text_char(&key, ch) => {
                     input.push(ch);
                     error = None;
                 }
@@ -299,6 +305,13 @@ fn handle_modal_key(
                 .as_ref()
                 .is_some_and(|c| !c.uri.trim().is_empty());
 
+            // Normalize stale mode if track or context disappeared while modal stayed open.
+            if !has_context && has_track {
+                kind_context = false;
+            } else if !has_track && has_context {
+                kind_context = true;
+            }
+
             match key.code {
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
                     if has_track && has_context {
@@ -316,7 +329,7 @@ fn handle_modal_key(
                 KeyCode::Backspace => {
                     tags_input.pop();
                 }
-                KeyCode::Char(ch) if !has_ctrl_or_alt(&key) => {
+                KeyCode::Char(ch) if is_plain_text_char(&key, ch) => {
                     tags_input.push(ch);
                 }
                 _ => {}
@@ -336,7 +349,7 @@ fn handle_modal_key(
                 if len == 0 {
                     selected = 0;
                 } else {
-                    selected = (selected + 1).min(len - 1);
+                    selected = selected.saturating_add(1).min(len - 1);
                 }
                 state.modal = ModalState::QuickPalette { query, selected };
                 return Vec::new();
@@ -349,10 +362,24 @@ fn handle_modal_key(
             }
             if is_ctrl_char(&key, 'a') {
                 let items = state.palette_items(&query);
-                let actions = if let Some(item) = items.get(selected) {
-                    queue_track_uri(&item.uri, state, now)
-                } else if items.is_empty() && !query.trim().is_empty() {
-                    queue_track_uri(&query, state, now)
+                let actions = if !items.is_empty() {
+                    let idx = selected.min(items.len().saturating_sub(1));
+                    queue_track_uri(&items[idx].uri, state, now)
+                } else if !query.trim().is_empty() {
+                    if let Ok(parsed) = parse_spotify_uri(&query) {
+                        if parsed.kind == EntityKind::Track {
+                            state.set_toast("Added to queue", now);
+                            vec![UiAction::Send(SoloistCommand::AddToQueue {
+                                uri: parsed.to_string(),
+                            })]
+                        } else {
+                            state.set_toast("Only tracks can be added to queue", now);
+                            Vec::new()
+                        }
+                    } else {
+                        state.set_toast("Invalid Spotify URI", now);
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 };
@@ -365,14 +392,13 @@ fn handle_modal_key(
             match key.code {
                 KeyCode::Enter => {
                     let items = state.palette_items(&query);
-                    if let Some(item) = items.get(selected) {
+                    if !items.is_empty() {
+                        let idx = selected.min(items.len().saturating_sub(1));
                         return vec![UiAction::Send(SoloistCommand::Play {
-                            uri: Some(item.uri.clone()),
+                            uri: Some(items[idx].uri.clone()),
                         })];
                     }
-                    if items.is_empty()
-                        && let Ok(parsed) = parse_spotify_uri(&query)
-                    {
+                    if let Ok(parsed) = parse_spotify_uri(&query) {
                         return vec![UiAction::Send(SoloistCommand::Play {
                             uri: Some(parsed.to_string()),
                         })];
@@ -382,7 +408,7 @@ fn handle_modal_key(
                     query.pop();
                     selected = 0;
                 }
-                KeyCode::Char(ch) if !has_ctrl_or_alt(&key) => {
+                KeyCode::Char(ch) if is_plain_text_char(&key, ch) => {
                     query.push(ch);
                     selected = 0;
                 }
@@ -394,13 +420,32 @@ fn handle_modal_key(
     }
 }
 
-fn has_ctrl_or_alt(key: &KeyEvent) -> bool {
-    key.modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+fn has_disallowed_chord_modifiers(mods: KeyModifiers) -> bool {
+    let ctrl_only = mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT);
+    let alt_only = mods.contains(KeyModifiers::ALT) && !mods.contains(KeyModifiers::CONTROL);
+    ctrl_only || alt_only || mods.contains(KeyModifiers::SUPER)
+}
+
+fn is_disallowed_command_key(key: &KeyEvent) -> bool {
+    if has_disallowed_chord_modifiers(key.modifiers) {
+        return true;
+    }
+    // Allow Windows AltGr (CONTROL | ALT) only for ASCII punctuation like '[' or ']'.
+    let alt_gr = key
+        .modifiers
+        .contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    alt_gr && !matches!(key.code, KeyCode::Char(ch) if ch.is_ascii_punctuation())
+}
+
+fn is_plain_text_char(key: &KeyEvent, ch: char) -> bool {
+    !ch.is_control() && !has_disallowed_chord_modifiers(key.modifiers)
 }
 
 fn is_ctrl_char(key: &KeyEvent, target: char) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
         && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&target))
 }
 
@@ -427,7 +472,10 @@ fn selected_panel_uri(state: &AppState) -> Option<String> {
             .map(|e| e.uri.as_str()),
     }?;
     let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(parse_spotify_uri(trimmed).map_or_else(|_| trimmed.to_owned(), |u| u.to_string()))
 }
 
 fn play_selected(state: &AppState) -> Vec<UiAction> {
@@ -506,78 +554,27 @@ fn build_bookmark_entry(
             .filter(|u| !u.trim().is_empty())
     }?;
 
-    let parsed = parse_spotify_uri(raw_uri).ok()?;
-    let canonical = parsed.to_string();
-    let already_exists = state.crates.entries().iter().any(|existing| {
-        parse_spotify_uri(&existing.uri)
-            .map_or_else(|_| existing.uri.trim().to_owned(), |u| u.to_string())
-            == canonical
-    });
-
-    let name = if already_exists {
-        String::new()
-    } else if kind_context {
-        match parsed.kind {
-            EntityKind::Album | EntityKind::Show => state
+    let artists = state
+        .current_item
+        .as_ref()
+        .map(|item| item.artists_display())
+        .unwrap_or_default();
+    build_live_crate_entry(
+        &state.crates,
+        LiveBookmarkMeta {
+            raw_uri,
+            is_context: kind_context,
+            explicit_name: None,
+            item_title: state.current_item.as_ref().map(|item| item.title()),
+            item_album: state
                 .current_item
                 .as_ref()
-                .and_then(|item| item.album_name())
-                .map(str::to_owned)
-                .unwrap_or_else(|| parsed.placeholder_name()),
-            _ => parsed.placeholder_name(),
-        }
-    } else {
-        state
-            .current_item
-            .as_ref()
-            .map(|item| item.title())
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| parsed.placeholder_name())
-    };
-
-    let subtitle = if kind_context && parsed.kind != EntityKind::Album {
-        String::new()
-    } else {
-        state
-            .current_item
-            .as_ref()
-            .map(|item| item.artists_display())
-            .unwrap_or_default()
-    };
-
-    Some(CrateEntry {
-        name,
-        subtitle,
-        kind: parsed.kind,
-        uri: canonical,
-        tags: parse_tags_input(tags_input),
-        added_at: today_utc_date(),
-    })
-}
-
-fn today_utc_date() -> String {
-    let days = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-// Howard Hinnant's days-to-civil formula.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
+                .and_then(|item| item.album_name()),
+            item_artists: &artists,
+            tags: parse_tags_input(tags_input),
+        },
+    )
+    .ok()
 }
 
 #[cfg(test)]
@@ -1083,5 +1080,154 @@ mod tests {
             handle_key(&mut state, key(KeyCode::Char('q')), t0),
             vec![UiAction::Quit { stop_daemon: false }]
         );
+    }
+
+    #[test]
+    fn quick_palette_clamps_on_queue_shrink_and_altgr_and_bookmark_normalization() {
+        let t0 = Instant::now();
+        let mut state = AppState::new(&Config::default(), CratesStore::default(), t0);
+        state.managed_daemon = true;
+        state.current_item = Some(make_entry(
+            "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9",
+            "Midnight City",
+            "M83",
+            None,
+        ));
+        state.position = PositionState {
+            position_ms: 20_000,
+            timestamp_ms: 0,
+            speed: 1.0,
+        };
+        state.upcoming = (0..5)
+            .map(|i| QueueEntry {
+                uid: format!("u{i}"),
+                source: QueueSource::Queue,
+                item: make_entry(
+                    &format!("spotify:track:{i:022}"),
+                    &format!("Song {i}"),
+                    "Artist",
+                    None,
+                ),
+            })
+            .collect();
+
+        // 1. QuickPalette with stale out-of-range selected=4 still acts cleanly on Enter/Ctrl+A after shrink.
+        state.modal = ModalState::QuickPalette {
+            query: String::new(),
+            selected: 4,
+        };
+        let shrunk: Vec<QueueEntry> = state.upcoming.iter().take(2).cloned().collect();
+        state.apply_soloist_event(
+            SoloistEvent::QueueChanged {
+                previous: Vec::new(),
+                upcoming: shrunk,
+            },
+            t0,
+        );
+        assert_eq!(
+            handle_key(&mut state, ctrl('a'), t0),
+            vec![UiAction::Send(SoloistCommand::AddToQueue {
+                uri: format!("spotify:track:{:022}", 1),
+            })]
+        );
+        assert_eq!(state.modal, ModalState::None);
+
+        // Even if selected was manually out-of-bounds, Enter still selects clamped last item.
+        state.modal = ModalState::QuickPalette {
+            query: String::new(),
+            selected: 99,
+        };
+        assert_eq!(
+            handle_key(&mut state, key(KeyCode::Enter), t0),
+            vec![UiAction::Send(SoloistCommand::Play {
+                uri: Some(format!("spotify:track:{:022}", 1)),
+            })]
+        );
+
+        // QuickPalette Ctrl+A with no hits and invalid query sets "Invalid Spotify URI" toast.
+        state.modal = ModalState::QuickPalette {
+            query: "not-a-spotify-uri".to_owned(),
+            selected: 0,
+        };
+        assert!(handle_key(&mut state, ctrl('a'), t0).is_empty());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.text == "Invalid Spotify URI")
+        );
+        state.modal = ModalState::None;
+
+        // 2. Windows AltGr (CONTROL | ALT) works for punctuation in normal mode and modal text,
+        //    while AltGr+letter, ctrl-only, alt-only, SUPER, and control chars are rejected.
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let alt_gr_key = |ch: char| KeyEvent {
+            code: KeyCode::Char(ch),
+            modifiers: alt_gr,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let mod_key = |ch: char, modifiers: KeyModifiers| KeyEvent {
+            code: KeyCode::Char(ch),
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+
+        // AltGr+[ seeks -5s in Normal mode; AltGr+q and AltGr+c do NOT quit.
+        assert_eq!(
+            handle_key(&mut state, alt_gr_key('['), t0),
+            vec![UiAction::Send(SoloistCommand::Seek {
+                position_ms: 15_000
+            })]
+        );
+        assert!(handle_key(&mut state, alt_gr_key('q'), t0).is_empty());
+        assert!(handle_key(&mut state, alt_gr_key('c'), t0).is_empty());
+        assert!(handle_key(&mut state, mod_key('q', KeyModifiers::ALT), t0).is_empty());
+        assert!(handle_key(&mut state, mod_key('q', KeyModifiers::SUPER), t0).is_empty());
+
+        // Help/QuitConfirm ignore modified chords (Alt+y, Ctrl+y, Super+y, AltGr+q).
+        state.modal = ModalState::QuitConfirm;
+        assert!(handle_key(&mut state, mod_key('y', KeyModifiers::ALT), t0).is_empty());
+        assert_eq!(state.modal, ModalState::QuitConfirm);
+        assert!(handle_key(&mut state, mod_key('y', KeyModifiers::CONTROL), t0).is_empty());
+        assert!(handle_key(&mut state, mod_key('y', KeyModifiers::SUPER), t0).is_empty());
+        assert!(handle_key(&mut state, alt_gr_key('q'), t0).is_empty());
+        assert_eq!(state.modal, ModalState::QuitConfirm);
+        state.modal = ModalState::None;
+
+        // Modal text accepts AltGr '@' / '[', rejects ctrl_only / alt_only / SUPER / control chars.
+        handle_key(&mut state, key(KeyCode::Char('p')), t0);
+        handle_key(&mut state, alt_gr_key('@'), t0);
+        handle_key(&mut state, alt_gr_key('['), t0);
+        handle_key(&mut state, mod_key('x', KeyModifiers::ALT), t0);
+        handle_key(&mut state, mod_key('x', KeyModifiers::SUPER), t0);
+        handle_key(&mut state, key(KeyCode::Char('\n')), t0);
+        handle_key(&mut state, key(KeyCode::Char('\x1b')), t0);
+        assert_eq!(
+            state.modal,
+            ModalState::Paste {
+                input: "@[".to_owned(),
+                error: None,
+            }
+        );
+        state.modal = ModalState::None;
+
+        // 3. Bookmark stale target normalization: context disappears while modal is open -> saves track.
+        state.modal = ModalState::Bookmark {
+            kind_context: true,
+            tags_input: "focus".to_owned(),
+        };
+        state.context = None;
+        let saved = handle_key(&mut state, key(KeyCode::Enter), t0);
+        assert_eq!(state.modal, ModalState::None);
+        match &saved[0] {
+            UiAction::SaveCrate(entry) => {
+                assert_eq!(entry.kind, EntityKind::Track);
+                assert_eq!(entry.uri, "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9");
+                assert_eq!(entry.name, "Midnight City");
+            }
+            other => panic!("expected SaveCrate, got {other:?}"),
+        }
     }
 }

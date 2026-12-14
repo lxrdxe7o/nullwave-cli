@@ -187,9 +187,14 @@ impl AppState {
                     self.is_active = false;
                     self.current_item = None;
                     self.context = None;
+                    self.position = PositionState::default();
+                    self.position_synced_at = now;
+                    self.available_actions.clear();
                     self.previous.clear();
                     self.upcoming.clear();
+                    self.pending_queue_steps = 0;
                     self.clamp_selection();
+                    self.clamp_quick_palette();
                     self.clear_art(now);
                 } else if matches!(
                     self.session,
@@ -231,13 +236,17 @@ impl AppState {
                 let prev_cover = self.current_cover_owned();
                 if item.is_some() {
                     self.is_active = true;
+                    self.position = PositionState {
+                        position_ms: 0,
+                        timestamp_ms: 0,
+                        speed: self.position.speed,
+                    };
+                } else {
+                    self.position.position_ms = self.current_position_ms(now);
+                    self.status = PlaybackStatus::Idle;
+                    self.is_active = false;
                 }
                 self.current_item = item;
-                self.position = PositionState {
-                    position_ms: 0,
-                    timestamp_ms: 0,
-                    speed: self.position.speed,
-                };
                 self.position_synced_at = now;
                 self.refresh_session_from_playback();
                 self.refresh_art_after_item_change(prev_uri.as_deref(), prev_cover.as_deref(), now)
@@ -295,6 +304,7 @@ impl AppState {
                 self.previous = previous;
                 self.upcoming = upcoming;
                 self.clamp_selection();
+                self.clamp_quick_palette();
                 None
             }
             SoloistEvent::Unknown { .. } => None,
@@ -325,6 +335,21 @@ impl AppState {
     /// Returns `true` when active animations or stepped queue skips need high-cadence ticks.
     pub fn needs_fast_tick(&self) -> bool {
         self.morph.is_active() || self.pending_queue_steps > 0 || self.view_fade_active
+    }
+
+    /// Returns the earliest deadline for expiring an active toast or view-switch fade.
+    pub fn next_wake_deadline(&self) -> Option<Instant> {
+        let toast_at = self.toast.as_ref().map(|t| t.expires_at);
+        let fade_at = self
+            .view_fade_active
+            .then_some(self.view_fade_until)
+            .flatten();
+        match (toast_at, fade_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Advances active color morphing and expires completed toasts or view fades.
@@ -483,6 +508,17 @@ impl AppState {
             .transition_to(DEFAULT_ACCENT, ART_MORPH_DURATION, now);
     }
 
+    fn clamp_quick_palette(&mut self) {
+        let len = if let ModalState::QuickPalette { query, .. } = &self.modal {
+            self.palette_items(query).len()
+        } else {
+            return;
+        };
+        if let ModalState::QuickPalette { selected, .. } = &mut self.modal {
+            *selected = (*selected).min(len.saturating_sub(1));
+        }
+    }
+
     fn refresh_art_after_item_change(
         &mut self,
         prev_uri: Option<&str>,
@@ -511,14 +547,16 @@ impl AppState {
 
         self.art_protocol = None;
         self.art_uri = None;
+        if new_uri.is_empty() {
+            self.morph
+                .transition_to(DEFAULT_ACCENT, ART_MORPH_DURATION, now);
+            return None;
+        }
         let Some(cover_url) = new_cover else {
             self.morph
                 .transition_to(DEFAULT_ACCENT, ART_MORPH_DURATION, now);
             return None;
         };
-        if new_uri.is_empty() {
-            return None;
-        }
         Some(AssetRequest {
             uri: new_uri.to_owned(),
             cover_url: cover_url.to_owned(),
@@ -1150,5 +1188,136 @@ mod tests {
         );
         assert!(state.art_protocol.is_none());
         assert!(state.art_uri.is_none());
+    }
+
+    #[test]
+    fn cleanup_edges_clamps_palette_resets_unpaired_clears_none_track_and_computes_wake_deadline() {
+        let t0 = Instant::now();
+        let mut state = AppState::new(&Config::default(), CratesStore::default(), t0);
+
+        // Set up 5 upcoming items and open QuickPalette with selected = 4.
+        state.upcoming = (0..5)
+            .map(|i| QueueEntry {
+                uid: format!("u{i}"),
+                source: QueueSource::Queue,
+                item: make_track(
+                    &format!("spotify:track:{i:022}"),
+                    &format!("Song {i}"),
+                    "Artist",
+                    "https://cdn.example/c.jpg",
+                    120_000,
+                ),
+            })
+            .collect();
+        state.modal = ModalState::QuickPalette {
+            query: String::new(),
+            selected: 4,
+        };
+
+        // QueueChanged shrinks upcoming to 2 items -> selected must clamp to 1.
+        let shrunk: Vec<QueueEntry> = state.upcoming.iter().take(2).cloned().collect();
+        state.apply_soloist_event(
+            SoloistEvent::QueueChanged {
+                previous: Vec::new(),
+                upcoming: shrunk,
+            },
+            t0,
+        );
+        assert_eq!(
+            state.modal,
+            ModalState::QuickPalette {
+                query: String::new(),
+                selected: 1,
+            }
+        );
+
+        // Start playback with custom accent and check TrackChanged { item: None }.
+        let track = make_track(
+            "spotify:track:9999999999999999999999",
+            "Active",
+            "Artist",
+            "https://cdn.example/active.jpg",
+            180_000,
+        );
+        state.apply_soloist_event(
+            SoloistEvent::PlaybackState(PlaybackState {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                item: Some(track),
+                position: PositionState {
+                    position_ms: 10_000,
+                    timestamp_ms: 0,
+                    speed: 1.0,
+                },
+                available_actions: vec!["pause".into()],
+                ..Default::default()
+            }),
+            t0,
+        );
+        let (ready, proto) =
+            make_asset_ready("spotify:track:9999999999999999999999", [210, 80, 60]);
+        assert!(state.apply_art_ready(ready, Some(proto), t0));
+        state.tick(t0 + Duration::from_millis(250));
+        assert_ne!(state.morph.current(), DEFAULT_ACCENT);
+
+        // TrackChanged { item: None } freezes position and clears Playing -> Idle, is_active = false.
+        let t_clear = t0 + Duration::from_secs(5);
+        state.apply_soloist_event(SoloistEvent::TrackChanged { item: None }, t_clear);
+        assert_eq!(state.status, PlaybackStatus::Idle);
+        assert!(!state.is_active);
+        assert_eq!(state.session, SessionState::PairedIdle);
+        assert_eq!(
+            state.current_position_ms(t_clear + Duration::from_secs(10)),
+            15_000
+        );
+
+        // Track with empty URI transitions morph back toward DEFAULT_ACCENT.
+        state.morph.transition_to(
+            Rgb {
+                r: 200,
+                g: 50,
+                b: 50,
+            },
+            Duration::ZERO,
+            t_clear,
+        );
+        let empty_uri_track = make_track(
+            "",
+            "Missing URI",
+            "Artist",
+            "https://cdn.example/x.jpg",
+            60_000,
+        );
+        state.apply_soloist_event(
+            SoloistEvent::TrackChanged {
+                item: Some(empty_uri_track),
+            },
+            t_clear,
+        );
+        assert!(state.morph.is_active());
+        state.tick(t_clear + Duration::from_millis(250));
+        assert_eq!(state.morph.current(), DEFAULT_ACCENT);
+
+        // AuthState { logged_in: false } clears position, available_actions, and pending_queue_steps.
+        state.pending_queue_steps = 3;
+        state.available_actions = vec!["skip_next".into()];
+        state.position.position_ms = 42_000;
+        state.apply_soloist_event(SoloistEvent::AuthState { logged_in: false }, t_clear);
+        assert_eq!(state.pending_queue_steps, 0);
+        assert!(state.available_actions.is_empty());
+        assert_eq!(state.position.position_ms, 0);
+        assert!(!state.needs_fast_tick());
+
+        // next_wake_deadline returns earliest of toast expiry and view fade completion.
+        assert_eq!(state.next_wake_deadline(), None);
+        state.set_toast("Saved", t_clear);
+        state.start_view_fade(t_clear);
+        let first_wake = state.next_wake_deadline().unwrap();
+        assert_eq!(first_wake, t_clear + VIEW_FADE_DURATION);
+        state.tick(first_wake);
+        assert!(!state.view_fade_active);
+        assert_eq!(state.next_wake_deadline(), Some(t_clear + TOAST_DURATION));
+        state.tick(t_clear + TOAST_DURATION);
+        assert_eq!(state.next_wake_deadline(), None);
     }
 }

@@ -7,7 +7,12 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::config::{AppPaths, Config};
-use crate::crates_store::{CrateEntry, CratesStore, EntityKind, SpotifyUri, parse_spotify_uri};
+#[cfg(test)]
+use crate::crates_store::civil_from_days;
+use crate::crates_store::{
+    CrateEntry, CratesStore, LiveBookmarkMeta, SpotifyUri, build_live_crate_entry,
+    parse_spotify_uri, resolve_crate_entry_name, today_utc_date,
+};
 use crate::soloist::client::{ClientError, EndpointSource, SoloistClient, discover_ws_addr};
 use crate::soloist::daemon::{
     ExpiryStatus, configured_data_dir, daemon_status, ensure_daemon_running,
@@ -33,30 +38,6 @@ pub(super) fn current_epoch_ms() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn today_utc_date() -> String {
-    let days = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-// Howard Hinnant's days-to-civil formula (inverse of days_from_civil in soloist/daemon.rs).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -833,27 +814,6 @@ fn run_crate(
     }
 }
 
-fn resolve_crate_entry_name(
-    store: &CratesStore,
-    canonical: &str,
-    explicit: Option<&str>,
-    fallback: impl FnOnce() -> String,
-) -> String {
-    if let Some(name) = explicit {
-        return name.trim().to_owned();
-    }
-    let already_exists = store.entries().iter().any(|existing| {
-        parse_spotify_uri(&existing.uri)
-            .map_or_else(|_| existing.uri.trim().to_owned(), |u| u.to_string())
-            == canonical
-    });
-    if already_exists {
-        String::new()
-    } else {
-        fallback()
-    }
-}
-
 fn resolve_crate_entry_from_live(
     opts: CrateAddOpts,
     store: &CratesStore,
@@ -876,49 +836,26 @@ fn resolve_crate_entry_from_live(
         (item.uri.as_str(), "invalid playing item URI")
     };
 
-    let parsed = parse_spotify_uri(raw_uri).map_err(|e| {
+    let artists = state
+        .item
+        .as_ref()
+        .map(|item| item.artists_display())
+        .unwrap_or_default();
+    build_live_crate_entry(
+        store,
+        LiveBookmarkMeta {
+            raw_uri,
+            is_context: opts.context,
+            explicit_name: opts.name.as_deref(),
+            item_title: state.item.as_ref().map(|item| item.title()),
+            item_album: state.item.as_ref().and_then(|item| item.album_name()),
+            item_artists: &artists,
+            tags: opts.tags,
+        },
+    )
+    .map_err(|e| {
         let _ = writeln!(err, "{invalid_label} '{raw_uri}': {e}");
         2
-    })?;
-    let canonical = parsed.to_string();
-    let entry_name = resolve_crate_entry_name(store, &canonical, opts.name.as_deref(), || {
-        if opts.context {
-            match parsed.kind {
-                EntityKind::Album | EntityKind::Show => state
-                    .item
-                    .as_ref()
-                    .and_then(|item| item.album_name())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| parsed.placeholder_name()),
-                _ => parsed.placeholder_name(),
-            }
-        } else {
-            state
-                .item
-                .as_ref()
-                .map(|item| item.title())
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| parsed.placeholder_name())
-        }
-    });
-    let subtitle = if opts.context && parsed.kind != EntityKind::Album {
-        String::new()
-    } else {
-        state
-            .item
-            .as_ref()
-            .map(|item| item.artists_display())
-            .unwrap_or_default()
-    };
-
-    Ok(CrateEntry {
-        name: entry_name,
-        subtitle,
-        kind: parsed.kind,
-        uri: canonical,
-        tags: opts.tags,
-        added_at: today_utc_date(),
     })
 }
 

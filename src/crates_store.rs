@@ -2,6 +2,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -390,6 +391,105 @@ impl CratesStore {
         scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         scored.into_iter().map(|(idx, _)| idx).collect()
     }
+}
+
+/// Metadata snapshot used to construct a [`CrateEntry`] from live or pasted Spotify entities.
+pub(crate) struct LiveBookmarkMeta<'a> {
+    pub raw_uri: &'a str,
+    pub is_context: bool,
+    pub explicit_name: Option<&'a str>,
+    pub item_title: Option<&'a str>,
+    pub item_album: Option<&'a str>,
+    pub item_artists: &'a str,
+    pub tags: Vec<String>,
+}
+
+/// Returns empty string when updating an already-stored URI without an explicit name so custom titles stay intact.
+pub(crate) fn resolve_crate_entry_name(
+    store: &CratesStore,
+    canonical: &str,
+    explicit: Option<&str>,
+    fallback: impl FnOnce() -> String,
+) -> String {
+    if let Some(name) = explicit {
+        return name.trim().to_owned();
+    }
+    let already_exists = store
+        .entries()
+        .iter()
+        .any(|existing| normalize_uri_str(&existing.uri) == canonical);
+    if already_exists {
+        String::new()
+    } else {
+        fallback()
+    }
+}
+
+/// Builds a [`CrateEntry`] for a live playing track or context while scoping context album/show metadata safely.
+pub(crate) fn build_live_crate_entry(
+    store: &CratesStore,
+    meta: LiveBookmarkMeta<'_>,
+) -> Result<CrateEntry, UriError> {
+    let parsed = parse_spotify_uri(meta.raw_uri)?;
+    let canonical = parsed.to_string();
+    let name = resolve_crate_entry_name(store, &canonical, meta.explicit_name, || {
+        if meta.is_context {
+            match parsed.kind {
+                EntityKind::Album | EntityKind::Show => meta
+                    .item_album
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| parsed.placeholder_name()),
+                _ => parsed.placeholder_name(),
+            }
+        } else {
+            meta.item_title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| parsed.placeholder_name())
+        }
+    });
+    let subtitle = if meta.is_context && parsed.kind != EntityKind::Album {
+        String::new()
+    } else {
+        meta.item_artists.trim().to_owned()
+    };
+
+    Ok(CrateEntry {
+        name,
+        subtitle,
+        kind: parsed.kind,
+        uri: canonical,
+        tags: meta.tags,
+        added_at: today_utc_date(),
+    })
+}
+
+/// Formats today's UTC date as `YYYY-MM-DD`.
+pub(crate) fn today_utc_date() -> String {
+    let days = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+// Howard Hinnant's days-to-civil formula (inverse of days_from_civil in soloist/daemon.rs).
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
